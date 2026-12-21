@@ -164,7 +164,10 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val djiSlots = controller.cameraSlots.filter { it.camera.isDji }
+            // Cameras this scene uses, and any other that is running, so it can still be stopped.
+            val djiSlots = controller.cameraSlots.filter {
+                it.camera.isDji && (controller.sceneUses(it.id) || it.djiWanted || it.djiState.busy)
+            }
             if (djiSlots.isNotEmpty()) {
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),

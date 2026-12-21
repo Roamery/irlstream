@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irlstream.app.StreamController
 import com.irlstream.app.audio.LevelMeter
+import kotlinx.coroutines.delay
 import kotlin.math.log10
 import kotlin.math.max
 
@@ -88,7 +89,10 @@ private fun MeterRow(source: MeterSource, muted: Boolean) {
     var active by remember { mutableStateOf(false) }
     LaunchedEffect(source.meter) {
         var last = 0L
+        var settled = false
         while (true) {
+            // About 30 times a second is plenty; on every screen refresh it would keep the phone drawing for nothing.
+            delay(30)
             withFrameNanos { now ->
                 val dt = if (last == 0L) 0f else (now - last) / 1e9f
                 last = now
@@ -106,7 +110,9 @@ private fun MeterRow(source: MeterSource, muted: Boolean) {
                         if (peakAge[ch] > 1.5f) peak[ch] = max(FLOOR_DB, peak[ch] - 20f * dt)
                     }
                 }
-                frame = now
+                // Silent and settled: nothing to redraw.
+                if (active || level.any { it > FLOOR_DB } || peak.any { it > FLOOR_DB } || !settled) frame = now
+                settled = !active && level.all { it <= FLOOR_DB } && peak.all { it <= FLOOR_DB }
             }
         }
     }

@@ -27,10 +27,6 @@ import java.io.File
  * through a [MediaPlayer] into a [CameraLayerFilter], over a black frame (for the bars when it doesn't fill).
  */
 class BlackoutMedia private constructor(val filters: List<BaseFilterRender>, private val onRelease: () -> Unit) {
-    /** True when the picture never changes (the encoder then sends almost nothing). */
-    var isStill = false
-        private set
-
     fun release() = onRelease()
 
     companion object {
@@ -105,7 +101,7 @@ class BlackoutMedia private constructor(val filters: List<BaseFilterRender>, pri
             val canvas = Canvas(bitmap)
             canvas.drawColor(Color.BLACK)
             draw(canvas)
-            return BlackoutMedia(listOf(fullFrame(bitmap))) {}.apply { isStill = true }
+            return BlackoutMedia(listOf(fullFrame(bitmap))) {}
         }
 
         private fun animated(drawable: AnimatedImageDrawable, frameW: Int, frameH: Int, fill: Boolean): BlackoutMedia {

@@ -183,6 +183,14 @@ class SrtlaClient(
         val best = connections.maxByOrNull { it.score() } ?: return
         if (best.score() < 0) return
         best.sendSrtPacket(packet)
+        countInFlight()
+    }
+
+    /** Kept current with every packet, because adaptive bitrate looks at it five times a second. */
+    private fun countInFlight() {
+        var count = 0
+        for (connection in connections) count += connection.inFlightCount
+        totalInFlight = count
     }
 
     private fun fail(message: String) {
@@ -201,7 +209,7 @@ class SrtlaClient(
         val now = System.nanoTime()
         val seconds = ((now - lastStatsNanos) / 1e9).coerceAtLeast(0.001)
         lastStatsNanos = now
-        totalInFlight = connections.sumOf { it.inFlightCount }
+        countInFlight()
         linkStats = connections.map {
             LinkStats(it.name, (it.pollBytesSent() * 8 / 1000 / seconds).toLong(), it.rttMs, it.inFlightCount, it.isRegistered)
         }
@@ -246,6 +254,7 @@ class SrtlaClient(
     override fun onSrtAck(sn: Long, rttUs: Long?) {
         if (rttUs != null) latestSrtRttMs = rttUs / 1000.0
         connections.forEach { it.handleSrtAckSn(sn) }
+        countInFlight()
     }
 
     override fun onSrtNak(sn: Long) {
@@ -254,5 +263,6 @@ class SrtlaClient(
 
     override fun onSrtlaAck(sn: Long) {
         connections.forEach { it.handleSrtlaAckSn(sn) }
+        countInFlight()
     }
 }

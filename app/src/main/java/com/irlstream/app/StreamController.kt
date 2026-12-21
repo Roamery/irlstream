@@ -40,10 +40,11 @@ import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
 import com.irlstream.app.scene.CameraLayerFilter
 import com.irlstream.app.scene.CameraLayerLook
 import com.pedro.encoder.input.gl.render.filters.`object`.TextObjectFilterRender
-import com.pedro.library.util.BitrateAdapter
+import com.pedro.library.util.QueueAwareBitrateAdapter
 
 private const val TAG = "stream"
 private const val TEXT_SIZE = 64f
+private const val MIN_VIDEO_BITRATE = 250_000
 private val ZOOM_TOKEN = Any()
 /** [StreamController.twitchViewers] when the channel is not live on Twitch (yet). */
 const val VIEWERS_NOT_LIVE = -1
@@ -142,6 +143,10 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
     /** Camera layers' input Surfaces, by layer id, once the GL side has created them. */
     private var overlaySurfaces: Map<String, Surface> = emptyMap()
     private var appliedSceneStructure: List<Any?>? = null
+    /** Draws everything below in the GL pipeline; a new one each time the pipeline starts (see [prepareGl]). */
+    private var sceneRender: com.irlstream.app.scene.SceneRender? = null
+    /** The scene's own filters in drawing order, without the blackout and mute ones on top. */
+    private var sceneFilters: List<BaseFilterRender> = emptyList()
     /** Counts up when a layer's shape may have changed, so the editor redraws its outline. */
     var layoutVersion by mutableStateOf(0)
         private set
@@ -213,6 +218,13 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     fun stopDjiCamera(id: String) {
         cameraSlots.firstOrNull { it.id == id }?.stopDji()
+    }
+
+    /** The scene on air shows this camera or uses its sound. */
+    fun sceneUses(cameraId: String): Boolean {
+        val scene = settings.activeScene ?: return false
+        return scene.cameraId == cameraId || scene.audio == cameraId ||
+            scene.layers.any { it.kind == LayerKind.CAMERA && it.visible && it.cameraId == cameraId }
     }
 
     /** Puts a scene on air. Every camera keeps decoding, so the switch is immediate. */
@@ -415,7 +427,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
      * leave their old layer Surfaces first); moving, resizing, cropping or rounding just updates the existing ones.
      */
     private fun applyScene() {
-        val gl = stream?.getGlInterface() ?: return
+        if (stream == null) return
         val scene = settings.activeScene
         val layers = scene?.layers?.filter { it.visible }.orEmpty().filter {
             // While the front camera is off, a back camera box over the phone background would just repeat it.
@@ -439,14 +451,13 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
         routeVideo {
             if (generation != sceneGeneration) return@routeVideo
             releaseBrowsers() // before their Surfaces go away with the filters
-            releaseBlackoutMedia()
-            gl.clearFilters()
             overlayFilters.clear()
             liveTexts.clear()
+            val filters = mutableListOf<BaseFilterRender>()
             // Phone camera as background: delay it first (before the layers) to match the external cameras.
-            sync.videoDelay = if (!usingIngest) com.irlstream.app.scene.DelayFilter(settings.fps).also { gl.addFilter(it) } else null
+            sync.videoDelay = if (!usingIngest) com.irlstream.app.scene.DelayFilter(settings.fps).also { filters += it } else null
             val tap = if (!usingIngest && layers.any { it.kind == LayerKind.BACK_CAMERA }) {
-                com.irlstream.app.scene.BackgroundTap().also { gl.addFilter(it) }
+                com.irlstream.app.scene.BackgroundTap().also { filters += it }
             } else {
                 null
             }
@@ -455,13 +466,46 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
                 if (layer.kind == LayerKind.BACK_CAMERA) (filter as CameraLayerFilter).background = tap
                 overlayFilters[layer.id] = filter
                 place(filter, layer)
-                gl.addFilter(filter)
+                filters += filter
             }
-            addStatusFilters() // mute/blackout symbols (or the blackout picture) on top of the scene
+            sceneFilters = filters
+            showFilters() // the mute/blackout symbols (or the blackout picture) stay on top
             layoutVersion++
             keepAlive.removeCallbacks(liveTextTick)
             if (layers.any { it.kind == LayerKind.CLOCK || it.kind == LayerKind.STATS }) keepAlive.post(liveTextTick)
         }
+    }
+
+    /** Puts the scene and what covers it on air together, between two frames. */
+    private fun showFilters() {
+        sceneRender?.filters = sceneFilters + statusFilters
+    }
+
+    /**
+     * Call right before the GL pipeline starts: it starts empty, so the scene is built again. The blackout or mute
+     * cover is there from the very first frame; layers follow once the cameras have left their old Surfaces.
+     */
+    private fun prepareGl() {
+        val gl = stream?.getGlInterface() ?: return
+        val render = com.irlstream.app.scene.SceneRender()
+        sceneRender = render
+        gl.setFilter(render)
+        gl.addFilter(render.preview)
+        sceneFilters = emptyList()
+        appliedSceneStructure = null
+        applyBlackout()
+        applyScene()
+    }
+
+    /** After something that may have stopped the GL pipeline: lets go of everything that drew into its Surfaces. */
+    private fun releaseIfGlStopped() {
+        if (stream?.getGlInterface()?.isRunning != false) return
+        releasePhoneCameras()
+        releaseBrowsers()
+        releaseBlackoutMedia()
+        sceneGeneration++ // Surfaces still on their way from the old pipeline no longer count
+        overlaySurfaces = emptyMap()
+        routeVideo()
     }
 
     private fun createFilter(layer: SceneLayer, generation: Int): BaseFilterRender? = try {
@@ -501,7 +545,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
                 }
             }
             LayerKind.IMAGE -> {
-                val bitmap = layer.imagePath?.let { BitmapFactory.decodeFile(it) }
+                val bitmap = layer.imagePath?.let { decodeImage(it) }
                 if (bitmap == null) {
                     null
                 } else {
@@ -524,6 +568,15 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
     } catch (e: Exception) {
         Log.w(TAG, "Cannot create layer ${layer.kind}", e)
         null
+    }
+
+    /** A picture for a layer, a large photo scaled down (by halves) to about what the stream can show. */
+    private fun decodeImage(path: String) = BitmapFactory.Options().run {
+        inJustDecodeBounds = true
+        BitmapFactory.decodeFile(path, this)
+        inSampleSize = com.irlstream.app.scene.imageSampleSize(outWidth, outHeight)
+        inJustDecodeBounds = false
+        BitmapFactory.decodeFile(path, this)
     }
 
     /** Web pages of browser layers, by layer id; they draw into their layer's Surface. */
@@ -652,7 +705,9 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
     private var wantLive = false
     private var srtla: SrtlaClient? = null
     private var abr: AdaptiveBitrate? = null
-    private var rtmpAdapter: BitrateAdapter? = null
+    private var rtmpAdapter: QueueAwareBitrateAdapter? = null
+    /** Between adaptive bitrate and the encoder; a new one for each connection. */
+    private var calmBitrate: com.irlstream.app.abr.CalmBitrate? = null
     private val abrTick = object : Runnable {
         override fun run() {
             val client = srtla ?: return
@@ -722,16 +777,11 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
             // Lock the back camera to one physical lens so the phone can't switch lenses on its own.
             openedLens = wantedLens()
             apiManager()?.setPhysicalCamera(openedLens)
-            val glWasRunning = s.getGlInterface().isRunning
+            // A stopped GL pipeline drops its filters, so draw the scene's layers again.
+            if (!s.getGlInterface().isRunning) prepareGl()
             s.startPreview(view)
             previewedView = view
             if (openedLens == null && onBackCamera) applyZoom(sharedZoom())
-            // A stopped GL pipeline drops its filters, so draw the scene's layers again.
-            if (!glWasRunning) {
-                appliedSceneStructure = null
-                applyScene()
-            }
-            applyBlackout()
             feedPhoneCameras()
             syncMicMeter()
         } else {
@@ -900,20 +950,26 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     /** Quarter turns that stand a camera picture upright for the way the phone is held. */
     private fun displayTurns(): Int {
-        val rotation = (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
-            .getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_90
-        return when (rotation) {
-            Surface.ROTATION_90 -> 3
-            Surface.ROTATION_270 -> 1
-            Surface.ROTATION_180 -> 2
-            else -> 0
-        }
+        return if (landscapeOrientation() == 180) 1 else 3
+    }
+
+    private var lastLandscape = 0
+
+    /**
+     * RootEncoder's camera orientation for the way the phone is held: 0 or 180. The app is landscape only, but behind
+     * the home or lock screen the display is upright; then this is the way it was before, so the stream stays wide.
+     */
+    private fun landscapeOrientation(): Int {
+        val now = CameraHelper.getCameraOrientation(context)
+        if (now == 0 || now == 180) lastLandscape = now
+        return lastLandscape
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
+            landscapeOrientation() // remember it for when the display is upright
             for (layer in settings.activeScene?.layers.orEmpty()) overlayFilters[layer.id]?.let { place(it, layer) }
         }
     }
@@ -924,12 +980,8 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
         if (s.isOnPreview) s.stopPreview()
         previewedView = null
         syncMicMeter()
-        // Not live: the GL pipeline (and the layers' Surfaces) stopped; startPreview builds the pages again.
-        if (!s.getGlInterface().isRunning) {
-            releasePhoneCameras()
-            releaseBrowsers()
-            releaseBlackoutMedia()
-        }
+        // Not live: the GL pipeline (and the layers' Surfaces) stopped; startPreview builds the scene again.
+        releaseIfGlStopped()
     }
 
     // --- Running in the background (StreamService) ---
@@ -1062,7 +1114,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
         if (!s.isStreaming && micSource.isRunning()) micSource.stop()
         return try {
             s.setVideoCodec(if (st.codec == Codec.H265) VideoCodec.H265 else VideoCodec.H264)
-            val rotation = CameraHelper.getCameraOrientation(context)
+            val rotation = landscapeOrientation()
             val videoOk = s.prepareVideo(
                 width = st.resolution.width,
                 height = st.resolution.height,
@@ -1100,18 +1152,23 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
             abortLive("Encoder setup failed")
             return
         }
+        calmBitrate = com.irlstream.app.abr.CalmBitrate { stream?.setVideoBitrateOnFly(it) }
+            .apply { setTarget(settings.bitrateKbps * 1000) }
         val uri = Uri.parse(url)
         when (uri.scheme?.lowercase()) {
             "rtmp", "rtmps" -> {
+                // Follows the send queue, not the measured bitrate: a calm (or blacked out) picture needs little, and
+                // taking that for a slow connection would leave it blurry when things start moving again.
+                val audio = settings.audioBitrateKbps * 1000
                 rtmpAdapter = if (settings.adaptiveBitrate) {
-                    BitrateAdapter { bitrate -> s.setVideoBitrateOnFly(bitrate) }.apply {
-                        setMaxBitrate(settings.bitrateKbps * 1000)
+                    QueueAwareBitrateAdapter(settings.bitrateKbps * 1000 + audio) { bitrate ->
+                        calmBitrate?.setTarget((bitrate - audio).coerceAtLeast(MIN_VIDEO_BITRATE))
                     }
                 } else {
                     null
                 }
                 s.getStreamClient().setReTries(1000)
-                s.startStream(url)
+                startStream(url)
             }
             "srt", "srtla" -> startSrt(uri, bonded = uri.scheme.equals("srtla", true))
             else -> abortLive("Unsupported URL. Use rtmp://, rtmps://, srt:// or srtla://")
@@ -1135,7 +1192,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     override fun onSrtlaReady(localPort: Int) {
         main.post {
-            val s = stream ?: return@post
+            if (stream == null) return@post
             val uri = pendingSrtUri ?: return@post
             if (!wantLive) return@post
             val path = uri.encodedPath.orEmpty()
@@ -1145,14 +1202,30 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
             if (settings.adaptiveBitrate) {
                 abr = AdaptiveBitrate(settings.bitrateKbps * 1000) { bitrate ->
                     main.post {
-                        stream?.setVideoBitrateOnFly(bitrate)
+                        if (!wantLive) return@post
+                        calmBitrate?.setTarget(bitrate)
                         targetKbps = bitrate / 1000L
                     }
                 }
             }
             main.removeCallbacks(abrTick)
             main.post(abrTick)
-            s.startStream(localUrl)
+            startStream(localUrl)
+        }
+    }
+
+    /** With the screen off, connecting again also starts the GL pipeline again, so the scene has to come back. */
+    private fun startStream(url: String) {
+        val s = stream ?: return
+        val gl = s.getGlInterface()
+        val starts = !gl.isRunning
+        if (starts) prepareGl()
+        s.startStream(url)
+        val display = CameraHelper.getCameraOrientation(context)
+        if (starts && !usingIngest && (display == 90 || display == 270)) {
+            // Starting took over the upright home or lock screen; keep the picture the way the app shows it.
+            gl.setIsPortrait(false)
+            gl.setCameraOrientation(if (landscapeOrientation() == 0) 270 else 90)
         }
     }
 
@@ -1169,8 +1242,11 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     private fun goOffline() {
         wantLive = false
-        main.removeCallbacksAndMessages(null)
+        // Only what belongs to being live: camera routing and other work also waits in this handler.
+        main.removeCallbacks(abrTick)
+        main.removeCallbacks(reconnect)
         stream?.let { if (it.isStreaming) it.stopStream() }
+        releaseIfGlStopped()
         syncMicMeter()
         srtla?.stop()
         srtla = null
@@ -1195,13 +1271,17 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
         }
         main.removeCallbacks(abrTick)
         stream?.let { if (it.isStreaming) it.stopStream() }
+        releaseIfGlStopped()
         syncMicMeter()
         srtla?.stop()
         srtla = null
         liveState = LiveState.RECONNECTING
         statusText = "Reconnecting in 5 s: $reason"
-        main.postDelayed({ if (wantLive) connect(url) }, 5000)
+        main.removeCallbacks(reconnect)
+        main.postDelayed(reconnect, 5000)
     }
+
+    private val reconnect = Runnable { if (wantLive) connect(settings.selected?.url?.trim().orEmpty()) }
 
     // --- Twitch chat (screen only) ---
 
@@ -1318,8 +1398,6 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
         if (chatVisible) refreshChat()
     }
 
-    private var blackoutEndedAt = 0L
-
     /** Blackout set to a scene: the scene that was on air before, to go back to afterwards. */
     private var sceneBeforeBlackout: String? = null
 
@@ -1329,7 +1407,6 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     fun toggleBlackout() {
         videoBlackedOut = !videoBlackedOut
-        if (!videoBlackedOut) blackoutEndedAt = SystemClock.elapsedRealtime()
         if (videoBlackedOut) {
             blackoutScene?.let { scene ->
                 sceneBeforeBlackout = settings.activeScene?.id
@@ -1351,10 +1428,6 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
     /** The user's blackout picture/GIF/video while it is on air. */
     private var blackoutMedia: com.irlstream.app.scene.BlackoutMedia? = null
 
-    /** Blackout shows a picture that never changes, so the encoder sends almost nothing (ABR must not react). */
-    private val blackoutIsStill: Boolean
-        get() = videoBlackedOut && sceneBeforeBlackout == null && blackoutMedia?.isStill != false
-
     private fun releaseBlackoutMedia() {
         blackoutMedia?.release()
         blackoutMedia = null
@@ -1364,22 +1437,14 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
      * Blackout: the user's picture, GIF or video, or a scene of theirs (switched in [toggleBlackout]), else a
      * black picture with the blackout symbol (and the muted-mic symbol when muted too). Mic muted alone: the
      * picture stays, with a muted-mic badge in the top-left corner. The preview shows the same as the stream.
-     * New filters every time: one that was in a stopped GL pipeline is not reused.
+     * New filters every time: one that was in a stopped GL pipeline is not reused. The old cover stays until the new
+     * one takes its place, so nothing shows in between.
      */
     private fun applyBlackout() {
-        val gl = stream?.getGlInterface() ?: return
-        if (gl.isVideoMuted) gl.unMuteVideo()
-        releaseBlackoutMedia()
-        statusFilters.forEach { gl.removeFilter(it) }
-        addStatusFilters()
-    }
-
-    /** After the scene's layers; the old ones must be gone from the GL chain already. */
-    private fun addStatusFilters() {
-        val gl = stream?.getGlInterface() ?: return
+        if (stream == null) return
         releaseBlackoutMedia()
         statusFilters = newStatusFilters()
-        statusFilters.forEach { gl.addFilter(it) }
+        showFilters()
     }
 
     private fun newStatusFilters(): List<BaseFilterRender> {
@@ -1472,6 +1537,8 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     override fun onConnectionSuccess() {
         main.post {
+            if (!wantLive) return@post
+            calmBitrate?.onConnected()
             liveState = LiveState.LIVE
             statusText = ""
             if (liveSinceMs == 0L) liveSinceMs = System.currentTimeMillis()
@@ -1484,15 +1551,14 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     override fun onNewBitrate(bitrate: Long) {
         main.post {
+            if (!wantLive) return@post
             sendKbps = bitrate / 1000
-            val s = stream
-            val adapter = rtmpAdapter
-            // Black frames take almost no bitrate; adapting to that would leave the picture blurry afterwards.
-            val blackoutJustEnded = SystemClock.elapsedRealtime() - blackoutEndedAt < 3000
-            if (adapter != null && s != null && srtla == null && !blackoutIsStill && !blackoutJustEnded) {
-                adapter.adaptBitrate(bitrate, s.getStreamClient().hasCongestion(20f))
-            }
+            calmBitrate?.onMeasured((bitrate.toInt() - settings.audioBitrateKbps * 1000).coerceAtLeast(0))
         }
+    }
+
+    override fun onStreamingStats(report: com.pedro.common.StreamingStatsReport) {
+        main.post { if (wantLive && srtla == null) rtmpAdapter?.onStreamingStats(report) }
     }
 
     override fun onDisconnect() {
@@ -1503,8 +1569,8 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     override fun onAuthError() {
         main.post {
+            goOffline() // clears the text, so the reason goes after it
             statusText = "Authentication failed: check the stream key"
-            goOffline()
         }
     }
 

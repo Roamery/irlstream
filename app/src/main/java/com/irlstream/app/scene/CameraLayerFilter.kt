@@ -247,17 +247,19 @@ open class CameraLayerFilter(
     }
 }
 
-/** Changes nothing; notes the picture as it is before any layer, so a layer can show the background again. */
-class BackgroundTap : CameraLayerFilter(16, 16, onSurfaceReady = {}) {
+/** Draws nothing; notes the picture as it is before any layer, so a layer can show the background again. */
+class BackgroundTap : BaseFilterRender(), SkippableFilter {
     var textureId = 0
         private set
 
-    init {
-        look = CameraLayerLook(2f, 2f, 1f, 1f) // a rect outside the frame: the picture passes through
+    override fun skip(inputTexId: Int): Boolean {
+        textureId = inputTexId
+        return true
     }
 
-    override fun drawFilter() {
-        textureId = previousTexId
-        super.drawFilter()
-    }
+    override fun initGlFilter(context: Context) {}
+    override fun initFBOLink() {}
+    override fun drawFilter() {}
+    override fun disableResources() {}
+    override fun release() {}
 }

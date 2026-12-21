@@ -4,6 +4,15 @@ User-visible changes to IRL Stream, newest first, grouped by date.
 
 ## 2026-12-21
 
+- Fixed the real picture showing for a moment during blackout when muting or changing scenes.
+- Fixed scenes and blackout disappearing from the stream after a reconnect with the phone locked or another app open.
+- Fixed the stream turning upright after a reconnect with the phone locked or another app open.
+- The button to start a DJI camera only shows in scenes that use the camera, or while it is running.
+- The phone picture stays smooth while camera sync delays it.
+- The app needs less processing power while live.
+- The picture gets sharp again within a few seconds after a blackout or a still scene, without a burst of data.
+- The "check the stream key" message now stays on screen.
+- Large photos in scenes take less memory.
 - IRL Stream can now be downloaded as an APK from GitHub, and is open source under the MIT License with full credits.
 
 ## 2026-12-19
