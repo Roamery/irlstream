@@ -1,0 +1,16 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+# Signing keys and secrets never go in the repo
+*.jks
+*.keystore
+*.p12
+keystore.properties
+*.env
+
+# Local handoff notes, not published
+CLAUDE.md

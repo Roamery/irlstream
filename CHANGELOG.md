@@ -1,0 +1,38 @@
+# Changelog
+
+User-visible changes to IRL Stream, newest first, grouped by date.
+
+## 2026-12-21
+
+- IRL Stream can now be downloaded as an APK from GitHub, and is open source under the MIT License with full credits.
+
+## 2026-12-19
+
+- Added Front camera and Back camera as scene sources, so the front camera and one back camera can be on screen together. With both on, 5x switches the front camera off until you pick another zoom (the phone cannot run it with the telephoto lens).
+
+## 2026-12-18
+
+- Reworked the scene editor: separate Scenes and Sources lists with show/hide, lock, drag to reorder and undo.
+- In the scene editor, drag a source on the picture to move it and pinch to resize it.
+
+## 2026-12-14
+
+- Added an app launcher icon.
+- Fixed deleted or changed scenes coming back because the app made a new scene for every unused camera.
+- Added the Twitch viewer count while live, also available as a stats layer item on the stream, with a setting to turn it off.
+- Added camera sync (test): delays the phone picture and mic to match external cameras, can measure the delay by sound, and shows a small undelayed picture for framing.
+- Fixed a black preview when opening the app again while it was already open.
+- Added audio level meters for each source on the main screen.
+- Fixed silent stream audio after switching from camera audio back to the mic while live.
+- Moved the phone zoom picker to a column on the right.
+- Added a choice of blackout screen: the symbol, your own picture, GIF or video, or one of your scenes. The app warns what a blackout scene still shows.
+
+## 2026-12-12
+
+- First version: RTMP, SRT and SRTLA streaming, external cameras over RTMP with DJI Bluetooth control, scenes, background streaming and Twitch chat with emotes.
+- Added browser source layers for alert overlays and widgets.
+- Added blackout and muted-mic symbols to the stream.
+- Added settings export and import.
+- Fixed the camera and microphone permission prompt disappearing on a fresh install.
+- Fixed going live with a bad URL or failed encoder setup: the app now goes back offline and says why.
+- Fixed an SRTLA crash when stopping.
