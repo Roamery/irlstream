@@ -166,6 +166,12 @@ class ScenePicture(
                         }
                     }
                 }
+                // The phone's own cameras wait for the external ones. (A back camera box over the phone background
+                // repeats that picture, which is delayed already.)
+                if (layer.kind == LayerKind.FRONT_CAMERA || (layer.kind == LayerKind.BACK_CAMERA && usingIngest())) {
+                    filter.delayMs = { sync.phoneDelayMs }
+                    filter.delayFps = settings().fps
+                }
                 filter
             }
             LayerKind.BROWSER -> {

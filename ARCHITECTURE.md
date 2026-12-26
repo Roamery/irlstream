@@ -40,6 +40,8 @@ and connects the owners below. It outlives the Activity (`IrlStreamApp` keeps it
   stop, `ScenePicture.glStopped` drops everything that drew into it.
 - The blackout cover goes on before anything switches.
 - `PhoneMic` is stopped before RootEncoder re-creates or takes over the audio source.
+- With camera sync, everything the phone films is late by the same amount: the background (`DelayFilter`) and the
+  phone cameras shown as boxes (`CameraLayerFilter.delayMs`), both through a `FrameRing`, and the mic.
 - Two phone cameras run at once only when the back one isn't locked to a physical lens.
 
 ## Where a change goes

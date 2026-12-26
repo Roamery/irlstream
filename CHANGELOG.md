@@ -4,6 +4,7 @@ User-visible changes to IRL Stream, newest first, grouped by date.
 
 ## 2026-12-26
 
+- Camera sync now also delays the front camera box (and the back camera box over an external camera), so it matches the rest of the picture.
 - Fixed blackout with "A scene" showing video when you switch or delete scenes during the blackout: the picture now stays black until you end the blackout.
 - Fixed a likely crash in camera sync after closing and reopening the app.
 - Fixed going live again after Stop in the notification running without the background service.

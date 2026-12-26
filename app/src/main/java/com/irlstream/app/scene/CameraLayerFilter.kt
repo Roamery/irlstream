@@ -50,6 +50,15 @@ open class CameraLayerFilter(
      */
     var background: BackgroundTap? = null
 
+    /**
+     * Set for the phone's own cameras: how far behind the camera is shown, in ms, read every frame (see CameraSync).
+     * The frames wait in a [FrameRing] at no more than the size the box is drawn at.
+     */
+    var delayMs: (() -> Int)? = null
+    /** Frames per second to keep while delayed. */
+    var delayFps = 30
+    private var delayed: DelayedPicture? = null
+
     @Volatile var look = CameraLayerLook(0.65f, 0.05f, 0.3f, 0.3f)
 
     var surface: Surface? = null
@@ -111,6 +120,7 @@ open class CameraLayerFilter(
             it.getTransformMatrix(stMatrix)
         }
         val l = look
+        val past = delayedTexture(l)
         GLES20.glUseProgram(program)
         vertices.position(0)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 16, vertices)
@@ -131,10 +141,12 @@ open class CameraLayerFilter(
         val m = if (l.mirror) -1f else 1f
         GLES20.glUniform4f(uTurn, c * m, -s * m, s, c)
         val tap = background
-        GLES20.glUniform1f(uUseBackground, if (tap != null) 1f else 0f)
+        // Both are ordinary textures laid out like the camera's picture, drawn in place of the live one.
+        val still = tap?.textureId ?: past
+        GLES20.glUniform1f(uUseBackground, if (still != 0) 1f else 0f)
         GLES20.glUniform1i(uBackground, 6)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE6)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tap?.textureId ?: 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, still)
 
         GLES20.glUniform1i(uScene, 4)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE4)
@@ -144,6 +156,33 @@ open class CameraLayerFilter(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture[0])
     }
 
+    /** The camera as it was [delayMs] ago, or 0 to show it live (no delay, or nothing from the camera yet). */
+    private fun delayedTexture(l: CameraLayerLook): Int {
+        val delay = delayMs?.invoke() ?: 0
+        if (delay <= 0) {
+            releaseDelayed()
+            return 0
+        }
+        if ((surfaceTexture?.timestamp ?: 0L) == 0L) return 0
+        // The box shows the uncropped part of the picture, so this is how wide the whole picture would be drawn.
+        val drawn = l.width * width / (1f - l.cropLeft - l.cropRight).coerceAtLeast(0.05f)
+        val turned = l.turns.mod(2) != 0
+        val current = delayed?.let { maxOf(it.width, it.height) } ?: 0
+        val (w, h) = delayFrameSize(delayFrameWidth(current, drawn), turned)
+        if (w != delayed?.width || h != delayed?.height) {
+            releaseDelayed()
+            delayed = DelayedPicture(w, h, delayFps)
+        }
+        val texture = delayed?.update(oesTexture[0], stMatrix, delay) ?: 0
+        GLES20.glViewport(0, 0, width, height)
+        return texture
+    }
+
+    private fun releaseDelayed() {
+        delayed?.release()
+        delayed = null
+    }
+
     override fun disableResources() {
         GLES20.glDisableVertexAttribArray(aPosition)
         GLES20.glDisableVertexAttribArray(aTexCoord)
@@ -151,6 +190,7 @@ open class CameraLayerFilter(
     }
 
     override fun release() {
+        releaseDelayed()
         if (program != 0) GLES20.glDeleteProgram(program)
         program = 0
         GLES20.glDeleteTextures(1, oesTexture, 0)
