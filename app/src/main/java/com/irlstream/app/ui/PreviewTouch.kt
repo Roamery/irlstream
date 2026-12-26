@@ -35,7 +35,7 @@ fun PreviewTouch(controller: StreamController, state: SceneEditorState, modifier
                 if (hit != null) state.selected = hit.id
                 // Fingers next to a source can still pinch the selected one.
                 val start = hit ?: scene.layers.firstOrNull { it.id == state.selected && it.visible && !it.locked }
-                val startRect = start?.let { controller.layerRect(it) }
+                val startRect = start?.let { controller.picture.layerRect(it) }
 
                 var pan = Offset.Zero
                 var zoom = 1f
@@ -63,10 +63,10 @@ fun PreviewTouch(controller: StreamController, state: SceneEditorState, modifier
             }
         },
     ) {
-        controller.layoutVersion // redraw when a layer's shape changes
+        controller.picture.layoutVersion // redraw when a layer's shape changes
         val scene = controller.settings.activeScene ?: return@Canvas
         val layer = scene.layers.firstOrNull { it.id == state.selected && it.visible } ?: return@Canvas
-        val rect = controller.layerRect(layer) ?: return@Canvas
+        val rect = controller.picture.layerRect(layer) ?: return@Canvas
         val frame = frameIn(controller, size.width, size.height)
         drawRect(
             color = if (layer.locked) Color(0xFFFFC107) else Color(0xFFFF5252),
@@ -103,10 +103,10 @@ private fun hitTest(
     val dy = slack / frame.height
     val under = layers.asReversed().filter { layer ->
         if (!layer.visible || layer.locked) return@filter false
-        val r = controller.layerRect(layer) ?: return@filter false
+        val r = controller.picture.layerRect(layer) ?: return@filter false
         x >= r.left - dx && x <= r.right + dx && y >= r.top - dy && y <= r.bottom + dy
     }
-    fun fillsPicture(layer: SceneLayer) = controller.layerRect(layer)!!.let { it.width() * it.height() > 0.8f }
+    fun fillsPicture(layer: SceneLayer) = controller.picture.layerRect(layer)!!.let { it.width() * it.height() > 0.8f }
     return under.firstOrNull { it.id == selected }
         ?: under.firstOrNull { !fillsPicture(it) }
         ?: under.firstOrNull()

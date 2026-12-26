@@ -12,11 +12,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.irlstream.app.abr.AdaptiveBitrate
+import com.irlstream.app.scene.LiveStats
+import com.irlstream.app.scene.ScenePicture
 import com.irlstream.app.audio.PhoneMic
 import com.irlstream.app.video.PhoneCameras
 import com.irlstream.app.video.Orientation
 import com.irlstream.app.video.VideoRouter
-import com.irlstream.app.scene.StatusCover
 import com.irlstream.app.chat.TwitchSession
 import android.view.Surface
 import com.irlstream.app.ingest.INGEST_SAMPLE_RATE
@@ -41,19 +42,9 @@ import com.pedro.common.VideoCodec
 import com.pedro.encoder.input.sources.audio.BufferAudioSource
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.generic.GenericStream
-import android.graphics.BitmapFactory
-import android.graphics.Paint
-import android.graphics.RectF
-import com.pedro.encoder.input.gl.render.filters.`object`.BaseObjectFilterRender
-import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
-import com.pedro.encoder.input.gl.render.filters.BaseFilterRender
-import com.irlstream.app.scene.CameraLayerFilter
-import com.irlstream.app.scene.CameraLayerLook
-import com.pedro.encoder.input.gl.render.filters.`object`.TextObjectFilterRender
 import com.pedro.library.util.QueueAwareBitrateAdapter
 
 private const val TAG = "stream"
-private const val TEXT_SIZE = 64f
 private const val MIN_VIDEO_BITRATE = 250_000
 
 /**
@@ -96,7 +87,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         context,
         settings = { settings },
         usingIngest = { usingIngest },
-        layerSurface = { overlaySurfaces[it] },
+        layerSurface = { picture.surface(it) },
         onMessage = { statusText = it },
     )
 
@@ -119,21 +110,27 @@ class StreamController(private val context: Context) : ConnectChecker {
         },
     )
 
-    // --- scenes: layers are RootEncoder object filters drawn over the background in the GL pipeline ---
-    private val overlayFilters = LinkedHashMap<String, BaseFilterRender>()
-    /** Content height / width of each layer, to keep its aspect ratio when sized. */
-    private val overlayAspect = HashMap<String, Float>()
-    /** Camera layers' input Surfaces, by layer id, once the GL side has created them. */
-    private var overlaySurfaces: Map<String, Surface> = emptyMap()
-    private var appliedSceneStructure: List<Any?>? = null
-    /** Draws everything below in the GL pipeline; a new one each time the pipeline starts (see [prepareGl]). */
-    private var sceneRender: com.irlstream.app.scene.SceneRender? = null
-    /** The scene's own filters in drawing order, without the blackout and mute ones on top. */
-    private var sceneFilters: List<BaseFilterRender> = emptyList()
-    /** Counts up when a layer's shape may have changed, so the editor redraws its outline. */
-    var layoutVersion by mutableStateOf(0)
-        private set
-    private var sceneGeneration = 0
+    /** Draws the scene on air, with the blackout and mute cover. */
+    val picture: ScenePicture by lazy {
+        ScenePicture(
+            context,
+            gl = { stream?.getGlInterface() },
+            settings = { settings },
+            usingIngest = { usingIngest },
+            blackout = { blackout },
+            muted = { muted },
+            stats = { LiveStats(liveState == LiveState.OFFLINE, liveSinceMs, sendKbps, rttMs, twitch.viewers, ingestInfo) },
+            phone = phone,
+            orientation = orientation,
+            sync = sync,
+            route = { routeVideo(it) },
+            onSurface = {
+                routeVideo()
+                phone.feedLayers()
+            },
+            onMessage = { statusText = it },
+        )
+    }
     private val ingestVideoSource by lazy {
         IngestVideoSource(
             onSurface = { surface ->
@@ -287,7 +284,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         val layer = settings.activeScene?.layers?.firstOrNull {
             it.kind == LayerKind.CAMERA && it.visible && it.cameraId == slot.id
         } ?: return null
-        return overlaySurfaces[layer.id]
+        return picture.surface(layer.id)
     }
 
     /** Hands the on-air camera's sound to the stream and points every decoder at its Surface; then [then]. */
@@ -299,279 +296,12 @@ class StreamController(private val context: Context) : ConnectChecker {
         router.route(then)
     }
 
-    /**
-     * Draws the scene on air. Adding, removing or changing a layer's content rebuilds the filters (cameras
-     * leave their old layer Surfaces first); moving, resizing, cropping or rounding just updates the existing ones.
-     */
-    private fun applyScene() {
-        if (stream == null) return
-        val scene = settings.activeScene
-        val layers = scene?.layers?.filter { it.visible }.orEmpty().filter {
-            // While the front camera is off, a back camera box over the phone background would just repeat it.
-            when (it.kind) {
-                LayerKind.FRONT_CAMERA -> phone.frontOn
-                LayerKind.BACK_CAMERA -> usingIngest || !phone.frontPaused
-                else -> true
-            }
-        }
-        val structure = listOf<Any?>(scene?.id, usingIngest) + layers.map {
-            listOf(it.id, it.kind, it.cameraId, it.imagePath, it.text, it.textColor, it.url, it.browserWidth, it.browserHeight)
-        }
-        if (structure == appliedSceneStructure) {
-            for (layer in layers) overlayFilters[layer.id]?.let { place(it, layer) }
-            updateLiveText()
-            return
-        }
-        appliedSceneStructure = structure
-        val generation = ++sceneGeneration
-        overlaySurfaces = emptyMap()
-        routeVideo {
-            if (generation != sceneGeneration) return@routeVideo
-            releaseBrowsers() // before their Surfaces go away with the filters
-            overlayFilters.clear()
-            liveTexts.clear()
-            val filters = mutableListOf<BaseFilterRender>()
-            // Phone camera as background: delay it first (before the layers) to match the external cameras.
-            sync.videoDelay = if (!usingIngest) com.irlstream.app.scene.DelayFilter(settings.fps).also { filters += it } else null
-            val tap = if (!usingIngest && layers.any { it.kind == LayerKind.BACK_CAMERA }) {
-                com.irlstream.app.scene.BackgroundTap().also { filters += it }
-            } else {
-                null
-            }
-            for (layer in layers) {
-                val filter = createFilter(layer, generation) ?: continue
-                if (layer.kind == LayerKind.BACK_CAMERA) (filter as CameraLayerFilter).background = tap
-                overlayFilters[layer.id] = filter
-                place(filter, layer)
-                filters += filter
-            }
-            sceneFilters = filters
-            showFilters() // the mute/blackout symbols (or the blackout picture) stay on top
-            layoutVersion++
-            keepAlive.removeCallbacks(liveTextTick)
-            if (layers.any { it.kind == LayerKind.CLOCK || it.kind == LayerKind.STATS }) keepAlive.post(liveTextTick)
-        }
-    }
-
-    /** Puts the scene and what covers it on air together, between two frames. */
-    private fun showFilters() {
-        sceneRender?.filters = sceneFilters + statusFilters
-    }
-
-    /**
-     * Call right before the GL pipeline starts: it starts empty, so the scene is built again. The blackout or mute
-     * cover is there from the very first frame; layers follow once the cameras have left their old Surfaces.
-     */
-    private fun prepareGl() {
-        val gl = stream?.getGlInterface() ?: return
-        val render = com.irlstream.app.scene.SceneRender()
-        sceneRender = render
-        gl.setFilter(render)
-        gl.addFilter(render.preview)
-        sceneFilters = emptyList()
-        appliedSceneStructure = null
-        applyBlackout()
-        applyScene()
-    }
-
     /** After something that may have stopped the GL pipeline: lets go of everything that drew into its Surfaces. */
     private fun releaseIfGlStopped() {
         if (stream?.getGlInterface()?.isRunning != false) return
         phone.release()
-        releaseBrowsers()
-        statusCover.release()
-        sceneGeneration++ // Surfaces still on their way from the old pipeline no longer count
-        overlaySurfaces = emptyMap()
+        picture.glStopped()
         routeVideo()
-    }
-
-    private fun createFilter(layer: SceneLayer, generation: Int): BaseFilterRender? = try {
-        when (layer.kind) {
-            LayerKind.CAMERA, LayerKind.FRONT_CAMERA, LayerKind.BACK_CAMERA -> {
-                overlayAspect[layer.id] = 9f / 16f
-                lateinit var filter: CameraLayerFilter
-                filter = CameraLayerFilter { surface ->
-                    main.post {
-                        if (generation == sceneGeneration && overlayFilters[layer.id] === filter) {
-                            overlaySurfaces = overlaySurfaces + (layer.id to surface)
-                            routeVideo()
-                            phone.feedLayers()
-                        }
-                    }
-                }
-                filter
-            }
-            LayerKind.BROWSER -> {
-                val url = layer.url.trim()
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                    null
-                } else {
-                    val w = layer.browserWidth.coerceIn(16, 3840)
-                    val h = layer.browserHeight.coerceIn(16, 2160)
-                    overlayAspect[layer.id] = h.toFloat() / w
-                    lateinit var filter: CameraLayerFilter
-                    filter = CameraLayerFilter(w, h, useAlpha = true) { surface ->
-                        main.post {
-                            if (generation == sceneGeneration && overlayFilters[layer.id] === filter) {
-                                browserSources.remove(layer.id)?.release()
-                                browserSources[layer.id] = com.irlstream.app.scene.BrowserSource(context, url, w, h, surface)
-                            }
-                        }
-                    }
-                    filter
-                }
-            }
-            LayerKind.IMAGE -> {
-                val bitmap = layer.imagePath?.let { decodeImage(it) }
-                if (bitmap == null) {
-                    null
-                } else {
-                    overlayAspect[layer.id] = bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1)
-                    ImageObjectFilterRender().apply { setImage(bitmap) }
-                }
-            }
-            LayerKind.TEXT -> {
-                val text = layer.text.ifBlank { " " }
-                setTextAspect(layer.id, text, text)
-                TextObjectFilterRender().apply { setText(text, TEXT_SIZE, layer.textColor) }
-            }
-            LayerKind.CLOCK, LayerKind.STATS -> {
-                val text = liveText(layer)
-                setTextAspect(layer.id, text, referenceText(layer))
-                liveTexts[layer.id] = text
-                TextObjectFilterRender().apply { setText(text, TEXT_SIZE, layer.textColor) }
-            }
-        }
-    } catch (e: Exception) {
-        Log.w(TAG, "Cannot create layer ${layer.kind}", e)
-        null
-    }
-
-    /** A picture for a layer, a large photo scaled down (by halves) to about what the stream can show. */
-    private fun decodeImage(path: String) = BitmapFactory.Options().run {
-        inJustDecodeBounds = true
-        BitmapFactory.decodeFile(path, this)
-        inSampleSize = com.irlstream.app.scene.imageSampleSize(outWidth, outHeight)
-        inJustDecodeBounds = false
-        BitmapFactory.decodeFile(path, this)
-    }
-
-    /** Web pages of browser layers, by layer id; they draw into their layer's Surface. */
-    private val browserSources = HashMap<String, com.irlstream.app.scene.BrowserSource>()
-
-    private fun releaseBrowsers() {
-        browserSources.values.forEach { it.release() }
-        browserSources.clear()
-    }
-
-    /** Text layers keep their font size: [reference] sets the scale, [text] the actual width. */
-    private fun setTextAspect(id: String, text: String, reference: String) {
-        val paint = Paint().apply { textSize = TEXT_SIZE }
-        val ref = paint.measureText(reference).coerceAtLeast(1f)
-        val h = paint.fontMetrics.let { it.descent - it.ascent }
-        overlayAspect[id] = h / ref
-        textWidthFactor[id] = paint.measureText(text).coerceAtLeast(1f) / ref
-    }
-
-    private val textWidthFactor = HashMap<String, Float>()
-    /** Current text of each clock/stats layer, to update only when it changes. */
-    private val liveTexts = HashMap<String, String>()
-
-    private fun referenceText(layer: SceneLayer): String = when (layer.kind) {
-        LayerKind.CLOCK -> if (layer.clockSeconds) "00:00:00" else "00:00"
-        else -> "6.0 Mbps · LIVE 0:00:00"
-    }
-
-    private fun liveText(layer: SceneLayer): String = when (layer.kind) {
-        LayerKind.CLOCK -> java.text.SimpleDateFormat(if (layer.clockSeconds) "HH:mm:ss" else "HH:mm", java.util.Locale.getDefault())
-            .format(java.util.Date())
-        LayerKind.STATS -> buildList {
-            val items = layer.statItems
-            if (StatItem.BITRATE in items) add("%.1f Mbps".format(sendKbps / 1000.0))
-            if (StatItem.LIVE_TIME in items) {
-                val s = if (liveSinceMs > 0) (System.currentTimeMillis() - liveSinceMs) / 1000 else 0
-                add(if (liveState == LiveState.OFFLINE) "OFFLINE" else "LIVE %d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60))
-            }
-            if (StatItem.RTT in items && rttMs > 0) add("$rttMs ms")
-            if (StatItem.VIEWERS in items) twitch.viewers?.takeIf { it >= 0 }?.let { add(if (it == 1) "1 viewer" else "$it viewers") }
-            if (StatItem.CAMERA_FPS in items) {
-                Regex("(\\d+) fps").find(ingestInfo)?.let { add("${it.groupValues[1]} fps") }
-            }
-        }.joinToString("  ·  ").ifEmpty { " " }
-        else -> layer.text
-    }
-
-    private fun updateLiveText() {
-        val layers = settings.activeScene?.layers.orEmpty()
-        for (layer in layers) {
-            if (layer.kind != LayerKind.CLOCK && layer.kind != LayerKind.STATS) continue
-            val filter = overlayFilters[layer.id] as? TextObjectFilterRender ?: continue
-            val text = liveText(layer)
-            if (text == liveTexts[layer.id]) continue
-            liveTexts[layer.id] = text
-            setTextAspect(layer.id, text, referenceText(layer))
-            filter.setText(text, TEXT_SIZE, layer.textColor)
-            place(filter, layer)
-            layoutVersion++
-        }
-    }
-
-    private val liveTextTick = object : Runnable {
-        override fun run() {
-            updateLiveText()
-            keepAlive.postDelayed(this, 500)
-        }
-    }
-
-    /**
-     * Where a layer of the scene on air is drawn, as fractions of the frame; null while it is not drawn. Position
-     * and size are percent of the frame; height follows from the content's aspect ratio.
-     */
-    fun layerRect(layer: SceneLayer): RectF? {
-        val filter = overlayFilters[layer.id] ?: return null
-        val frameAspect = settings.resolution.width.toFloat() / settings.resolution.height
-        val left = layer.x / 100f
-        val top = layer.y / 100f
-        var width = layer.size / 100f
-        var height = width * (overlayAspect[layer.id] ?: 1f) * frameAspect
-        if (filter is CameraLayerFilter && layer.cropEnabled) {
-            val visibleW = (1f - (layer.cropLeft + layer.cropRight) / 100f).coerceAtLeast(0.05f)
-            val visibleH = (1f - (layer.cropTop + layer.cropBottom) / 100f).coerceAtLeast(0.05f)
-            height *= visibleH / visibleW
-        }
-        // Text keeps its font size, so its width follows the text.
-        if (layer.kind != LayerKind.IMAGE && filter !is CameraLayerFilter) width *= textWidthFactor[layer.id] ?: 1f
-        return RectF(left, top, left + width, top + height)
-    }
-
-    private fun place(filter: BaseFilterRender, layer: SceneLayer) {
-        val rect = layerRect(layer) ?: return
-        if (filter is CameraLayerFilter) {
-            val crop = if (layer.cropEnabled) layer else null
-            filter.look = CameraLayerLook(
-                left = rect.left,
-                top = rect.top,
-                width = rect.width(),
-                height = rect.height(),
-                cropLeft = (crop?.cropLeft ?: 0f) / 100f,
-                cropTop = (crop?.cropTop ?: 0f) / 100f,
-                cropRight = (crop?.cropRight ?: 0f) / 100f,
-                cropBottom = (crop?.cropBottom ?: 0f) / 100f,
-                radius = if (layer.roundedEnabled) layer.cornerRadius / 100f else 0f,
-                // The back camera shown again is the finished background, already upright.
-                turns = when {
-                    // Unmirrored, the front sensor's picture arrives half a turn from the back one's.
-                    layer.kind == LayerKind.FRONT_CAMERA -> orientation.turns() + 2
-                    layer.kind == LayerKind.BACK_CAMERA && usingIngest -> orientation.turns()
-                    else -> 0
-                },
-                mirror = layer.kind == LayerKind.FRONT_CAMERA && layer.mirror,
-            )
-            return
-        }
-        if (filter !is BaseObjectFilterRender) return
-        filter.setScale(rect.width() * 100f, rect.height() * 100f)
-        filter.setPosition(layer.x, layer.y)
     }
 
     /** One full try at reaching the receiver, with everything that exists only for it. */
@@ -656,7 +386,7 @@ class StreamController(private val context: Context) : ConnectChecker {
             applyServer()
             phone.closeUnwanted()
             applyInput()
-            applyScene()
+            picture.apply()
         }
     }
 
@@ -691,7 +421,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         if (s.isStreaming || prepare()) {
             phone.beforePreview(streaming = s.isStreaming)
             // A stopped GL pipeline drops its filters, so draw the scene's layers again.
-            if (!s.getGlInterface().isRunning) prepareGl()
+            if (!s.getGlInterface().isRunning) picture.rebuild()
             s.startPreview(view)
             previewedView = view
             phone.afterPreview()
@@ -711,7 +441,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
             orientation.landscape() // remember it for when the display is upright
-            for (layer in settings.activeScene?.layers.orEmpty()) overlayFilters[layer.id]?.let { place(it, layer) }
+            picture.placeAll()
         }
     }
 
@@ -783,7 +513,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         val covered = blackout.sceneGoingOnAir(newSettings.activeScene?.id, newSettings.blackoutSceneId)
         if (covered != blackout) {
             blackout = covered
-            applyBlackout()
+            picture.applyCover()
         }
         // A replaced blackout file is no longer needed.
         old.blackoutMediaPath?.takeIf { it != newSettings.blackoutMediaPath }?.let { runCatching { java.io.File(it).delete() } }
@@ -797,9 +527,9 @@ class StreamController(private val context: Context) : ConnectChecker {
         applyInput()
         phone.applyLens(isSource = s.videoSource === phone.source)
         routeVideo()
-        applyScene()
+        picture.apply()
         phone.feedLayers()
-        if (blackoutChanged && videoBlackedOut) applyBlackout()
+        if (blackoutChanged && videoBlackedOut) picture.applyCover()
         if (needsRestart && !s.isStreaming && s.isOnPreview) {
             s.stopPreview()
             startPreview()
@@ -932,7 +662,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         val s = stream ?: return
         val gl = s.getGlInterface()
         val starts = !gl.isRunning
-        if (starts) prepareGl()
+        if (starts) picture.rebuild()
         s.startStream(url)
         val display = CameraHelper.getCameraOrientation(context)
         if (starts && !usingIngest && (display == 90 || display == 270)) {
@@ -1005,37 +735,21 @@ class StreamController(private val context: Context) : ConnectChecker {
             blackout = Blackout.Off // the cover stays on screen until applyBlackout below
             back?.let { selectScene(it) }
         }
-        applyBlackout()
-    }
-
-    /** Last filters of the chain: what viewers see for blackout and mute (see [applyBlackout]). */
-    private var statusFilters: List<BaseFilterRender> = emptyList()
-    private val statusCover = StatusCover { statusText = it }
-
-    /**
-     * Puts the blackout and mute cover on air (see [StatusCover]; a blackout scene is switched in
-     * [toggleBlackout]). The preview shows the same as the stream. The old cover stays until the new one takes its
-     * place, so nothing shows in between.
-     */
-    private fun applyBlackout() {
-        if (stream == null) return
-        statusFilters = statusCover.filters(settings, blackout, muted)
-        showFilters()
+        picture.applyCover()
     }
 
     fun toggleMute() {
         muted = !muted
         mic.setMuted(muted)
         cameraSlots.forEach { it.pipeline.muted = muted }
-        applyBlackout()
+        picture.applyCover()
     }
 
     fun release() {
         goOffline()
         stopPreview()
         phone.release()
-        releaseBrowsers()
-        statusCover.release()
+        picture.release()
         (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         rtmpServer?.stop()
         rtmpServer = null
