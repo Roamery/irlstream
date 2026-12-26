@@ -60,7 +60,7 @@ private val chatText = TextStyle(
 /** See-through Twitch chat on the phone's screen only (never in the stream), newest at the bottom. */
 @Composable
 fun ChatOverlay(controller: StreamController, modifier: Modifier) {
-    val chat = controller.chat
+    val chat = controller.twitch.chat
     val listState = rememberLazyListState()
     // Follow new messages unless you scrolled up to read.
     val atBottom by remember {
@@ -129,10 +129,10 @@ private fun ChatLine(m: ChatMessage) {
 
 @Composable
 private fun ChatInput(controller: StreamController) {
-    val chat = controller.chat
+    val chat = controller.twitch.chat
     var draft by remember { mutableStateOf("") }
     fun send() {
-        if (controller.chat.send(draft)) draft = ""
+        if (controller.twitch.chat.send(draft)) draft = ""
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -163,7 +163,7 @@ private fun ChatInput(controller: StreamController) {
             }
         } else {
             Text(
-                if (controller.twitchLogin == null) "Sign in with Twitch in Settings › Chat to send" else "Connecting…",
+                if (controller.twitch.login == null) "Sign in with Twitch in Settings › Chat to send" else "Connecting…",
                 style = chatText.copy(fontSize = 12.sp, color = Color(0xFFAAAAAA)),
                 modifier = Modifier.padding(vertical = 10.dp),
             )

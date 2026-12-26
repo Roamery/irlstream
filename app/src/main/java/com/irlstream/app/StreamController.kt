@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.irlstream.app.abr.AdaptiveBitrate
+import com.irlstream.app.chat.TwitchSession
 import android.view.Surface
 import com.irlstream.app.ingest.INGEST_SAMPLE_RATE
 import com.irlstream.app.ingest.IngestVideoSource
@@ -56,8 +57,6 @@ private const val TAG = "stream"
 private const val TEXT_SIZE = 64f
 private const val MIN_VIDEO_BITRATE = 250_000
 private val ZOOM_TOKEN = Any()
-/** [StreamController.twitchViewers] when the channel is not live on Twitch (yet). */
-const val VIEWERS_NOT_LIVE = -1
 
 /**
  * Owns the capture/encode/transport pipeline. RootEncoder's GenericStream does OpenGL preview,
@@ -625,7 +624,7 @@ class StreamController(private val context: Context) : ConnectChecker {
                 add(if (liveState == LiveState.OFFLINE) "OFFLINE" else "LIVE %d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60))
             }
             if (StatItem.RTT in items && rttMs > 0) add("$rttMs ms")
-            if (StatItem.VIEWERS in items) twitchViewers?.takeIf { it >= 0 }?.let { add(if (it == 1) "1 viewer" else "$it viewers") }
+            if (StatItem.VIEWERS in items) twitch.viewers?.takeIf { it >= 0 }?.let { add(if (it == 1) "1 viewer" else "$it viewers") }
             if (StatItem.CAMERA_FPS in items) {
                 Regex("(\\d+) fps").find(ingestInfo)?.let { add("${it.groupValues[1]} fps") }
             }
@@ -1050,11 +1049,14 @@ class StreamController(private val context: Context) : ConnectChecker {
     private val keepAlive = Handler(Looper.getMainLooper())
     private var background = BackgroundState.OFF
 
+    /** Twitch chat on the phone screen, sign-in and the viewer count. */
+    val twitch = TwitchSession(context, settings = { settings }, live = { connection.wanted })
+
     private val keepAliveTick = object : Runnable {
         override fun run() {
             updateBackgroundService()
             sync.tick(micSource.isRunning())
-            tickTwitchViewers()
+            twitch.tickViewers()
             keepAlive.postDelayed(this, 1000)
         }
     }
@@ -1102,9 +1104,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         old.blackoutMediaPath?.takeIf { it != newSettings.blackoutMediaPath }?.let { runCatching { java.io.File(it).delete() } }
         val blackoutChanged = newSettings.blackoutMode != old.blackoutMode ||
             newSettings.blackoutMediaPath != old.blackoutMediaPath || newSettings.blackoutFill != old.blackoutFill
-        if (chatVisible && (newSettings.twitchChannel != old.twitchChannel || newSettings.twitchClientId != old.twitchClientId)) {
-            refreshChat()
-        }
+        twitch.settingsChanged(old)
         val s = stream ?: return
         syncCameras()
         applyServer()
@@ -1309,121 +1309,6 @@ class StreamController(private val context: Context) : ConnectChecker {
 
     private val reconnect: Runnable = Runnable {
         if (connection == Connection.WaitingToRestart) connect(settings.selected?.url?.trim().orEmpty(), again = true)
-    }
-
-    // --- Twitch chat (screen only) ---
-
-    val chat = com.irlstream.app.chat.TwitchChat()
-    private val twitchAuth = com.irlstream.app.chat.TwitchAuth(context)
-    var chatVisible by mutableStateOf(false)
-        private set
-    /** Signed-in Twitch account, or null. */
-    var twitchLogin by mutableStateOf(twitchAuth.login)
-        private set
-    /** Progress of signing in: the code to enter, or an error. Empty when idle. */
-    var twitchSignInText by mutableStateOf("")
-        private set
-    /** Where to enter the code; the settings screen opens it in the browser. */
-    var twitchSignInUrl by mutableStateOf<String?>(null)
-        private set
-    @Volatile private var signInGeneration = 0
-
-    /**
-     * Viewers on the Twitch channel (Settings › Chat, else the signed-in account) while live: null = unknown
-     * (offline here, not signed in, or not checked yet), [VIEWERS_NOT_LIVE] = Twitch doesn't show the stream yet.
-     */
-    var twitchViewers by mutableStateOf<Int?>(null)
-        private set
-    private var viewersCheckedAt = 0L
-    private var viewersBusy = false
-
-    /** Every 30 s while live (Twitch updates the number about once a minute). Called from the 1 s tick. */
-    private fun tickTwitchViewers() {
-        val clientId = settings.twitchClientId.trim()
-        val channel = settings.twitchChannel.trim().ifBlank { twitchLogin.orEmpty() }
-        if (!settings.twitchViewerCount || !connection.wanted || twitchLogin == null || clientId.isEmpty() || channel.isEmpty()) {
-            twitchViewers = null
-            viewersCheckedAt = 0L
-            return
-        }
-        val now = SystemClock.elapsedRealtime()
-        if (viewersBusy || (viewersCheckedAt != 0L && now - viewersCheckedAt < 30_000)) return
-        viewersBusy = true
-        viewersCheckedAt = now
-        Thread {
-            val result = runCatching {
-                twitchAuth.ensureValid(clientId) // refreshes an expired token
-                twitchAuth.viewerCount(clientId, channel)
-            }
-            main.post {
-                viewersBusy = false
-                if (!connection.wanted) return@post
-                result.onSuccess { twitchViewers = it ?: VIEWERS_NOT_LIVE }
-                    .onFailure { Log.w(TAG, "Twitch viewer count: ${it.message}") }
-            }
-        }.start()
-    }
-
-    fun toggleChat() {
-        chatVisible = !chatVisible
-        if (chatVisible) refreshChat()
-    }
-
-    /** (Re)connects chat to the configured channel, signed in when possible. */
-    fun refreshChat() {
-        val s = settings
-        Thread {
-            val login = twitchAuth.ensureValid(s.twitchClientId.trim())
-            val token = if (login != null) twitchAuth.accessToken else null
-            main.post {
-                twitchLogin = login ?: twitchAuth.login.takeIf { twitchAuth.accessToken != null }
-                chat.connect(s.twitchChannel.ifBlank { login.orEmpty() }, token, login)
-            }
-        }.start()
-    }
-
-    fun startTwitchSignIn(clientId: String) {
-        val id = clientId.trim()
-        if (id.isEmpty()) {
-            twitchSignInText = "Enter your Twitch app's Client ID first."
-            return
-        }
-        val generation = ++signInGeneration
-        twitchSignInText = "Asking Twitch for a code…"
-        Thread {
-            try {
-                val code = twitchAuth.startDeviceFlow(id)
-                main.post {
-                    twitchSignInText = "Enter the code ${code.userCode} at ${code.verificationUri.removePrefix("https://")}"
-                    twitchSignInUrl = code.verificationUri
-                }
-                val login = twitchAuth.waitForSignIn(id, code) { generation != signInGeneration }
-                main.post {
-                    if (generation != signInGeneration) return@post
-                    twitchSignInUrl = null
-                    if (login != null) {
-                        twitchLogin = login
-                        twitchSignInText = ""
-                        chat.disconnect()
-                        refreshChat()
-                    } else {
-                        twitchSignInText = "The code expired. Try again."
-                    }
-                }
-            } catch (e: Exception) {
-                main.post { twitchSignInText = "Twitch sign-in failed: ${e.message}" }
-            }
-        }.start()
-    }
-
-    fun signOutOfTwitch() {
-        signInGeneration++
-        twitchAuth.signOut()
-        twitchLogin = null
-        twitchSignInText = ""
-        twitchSignInUrl = null
-        chat.disconnect()
-        if (chatVisible) refreshChat()
     }
 
     /** The scene blackout puts on air, if that is the setting and the scene still exists. */

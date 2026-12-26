@@ -123,16 +123,16 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
         if (!editingScene) {
             // Bottom-left, clear of the front camera cutout (middle of the left edge in landscape).
             RoundButton(
-                onClick = controller::toggleChat,
+                onClick = controller.twitch::toggleChat,
                 modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 24.dp),
             ) {
                 Icon(
                     Icons.AutoMirrored.Filled.Chat,
                     "Twitch chat",
-                    tint = if (controller.chatVisible) Color(0xFFB388FF) else Color.White,
+                    tint = if (controller.twitch.chatVisible) Color(0xFFB388FF) else Color.White,
                 )
             }
-            if (controller.chatVisible) {
+            if (controller.twitch.chatVisible) {
                 ChatOverlay(
                     controller,
                     Modifier
@@ -390,10 +390,10 @@ private fun StatusPanel(controller: StreamController, modifier: Modifier) {
                 fontSize = small,
             )
         }
-        controller.twitchViewers?.let { viewers ->
+        controller.twitch.viewers?.let { viewers ->
             Text(
                 when {
-                    viewers == com.irlstream.app.VIEWERS_NOT_LIVE -> "Twitch: not live yet"
+                    viewers == com.irlstream.app.chat.VIEWERS_NOT_LIVE -> "Twitch: not live yet"
                     viewers == 1 -> "1 viewer on Twitch"
                     else -> "$viewers viewers on Twitch"
                 },

@@ -180,11 +180,11 @@ private fun ChatTab(s: AppSettings, controller: com.irlstream.app.StreamControll
 
     HorizontalDivider()
     Text("Sending messages", style = MaterialTheme.typography.titleMedium)
-    val login = controller.twitchLogin
+    val login = controller.twitch.login
     if (login != null) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Signed in as $login", modifier = Modifier.weight(1f))
-            TextButton(onClick = controller::signOutOfTwitch) { Text("Sign out") }
+            TextButton(onClick = controller.twitch::signOut) { Text("Sign out") }
         }
     } else {
         Text(
@@ -206,12 +206,12 @@ private fun ChatTab(s: AppSettings, controller: com.irlstream.app.StreamControll
             OutlinedButton(onClick = { uriHandler.openUri("https://dev.twitch.tv/console/apps/create") }) {
                 Text("Open dev.twitch.tv")
             }
-            Button(onClick = { controller.startTwitchSignIn(s.twitchClientId) }, enabled = s.twitchClientId.isNotBlank()) {
+            Button(onClick = { controller.twitch.signIn(s.twitchClientId) }, enabled = s.twitchClientId.isNotBlank()) {
                 Text("Sign in with Twitch")
             }
         }
-        if (controller.twitchSignInText.isNotEmpty()) Text(controller.twitchSignInText, fontWeight = FontWeight.Bold)
-        controller.twitchSignInUrl?.let { url ->
+        if (controller.twitch.signInText.isNotEmpty()) Text(controller.twitch.signInText, fontWeight = FontWeight.Bold)
+        controller.twitch.signInUrl?.let { url ->
             OutlinedButton(onClick = { uriHandler.openUri(url) }) { Text("Open the Twitch sign-in page") }
         }
     }
