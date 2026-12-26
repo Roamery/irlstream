@@ -113,7 +113,7 @@ fun ScenePicker(controller: StreamController, onEdit: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (scene in settings.scenes) {
-            val slot = scene.cameraId?.let { id -> controller.cameraSlots.firstOrNull { it.id == id } }
+            val slot = scene.cameraId?.let { id -> controller.cameras.slots.firstOrNull { it.id == id } }
             Pill(scene.name.ifEmpty { "Scene" }, selected = scene.id == activeId, dot = slot?.connected) {
                 controller.selectScene(scene.id)
             }

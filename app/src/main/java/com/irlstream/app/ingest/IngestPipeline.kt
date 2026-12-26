@@ -50,7 +50,6 @@ class IngestPipeline(
     /** Where the decoder points while off air; nothing is rendered into it. */
     private var offscreen: ImageReader? = null
     private var connected = false
-    private var clockBase: Long? = null
 
     private var videoCodec: IngestCodec? = null
     private var parameterSets: List<ByteArray> = emptyList()
@@ -220,49 +219,22 @@ class IngestPipeline(
 
     // --- jitter buffer ---
 
-    /** Earliest arrival relative to the camera clock (now - timestamp), per second of the last ten. */
-    private val arrivalMins = ArrayDeque<LongArray>()
-    private var lastAdjustMs = 0L
+    private val clock = JitterClock()
 
     private fun schedule(tsMs: Long, action: () -> Unit) {
-        val now = SystemClock.uptimeMillis()
-        val target = latencyMs + extraDelayMs
-        val offset = now - tsMs
-        val second = now / 1000
-        val last = arrivalMins.lastOrNull()
-        if (last != null && last[0] == second) last[1] = minOf(last[1], offset) else arrivalMins.addLast(longArrayOf(second, offset))
-        while (arrivalMins.size > 10) arrivalMins.removeFirst()
-        var base = clockBase
-        // (Re)anchor on the first frame, and when the camera's clock jumps or we fall far behind.
-        if (base == null || base + tsMs < now - 1000 || base + tsMs > now + target + 3000) {
-            base = now + target - tsMs
-            arrivalMins.clear()
-            arrivalMins.addLast(longArrayOf(second, offset))
-        } else if (now - lastAdjustMs >= 100) {
-            // Keep the buffer at `target` above the quickest arrival of the last seconds: a late first frame (a burst
-            // at connect) no longer adds lag for good, and a changed extra delay is reached gently.
-            // At most 5 ms per 100 ms, so frames stay in order.
-            lastAdjustMs = now
-            val ideal = arrivalMins.minOf { it[1] } + target
-            val diff = ideal - base
-            if (kotlin.math.abs(diff) > 8) base += diff.coerceIn(-5, 5)
-        }
-        clockBase = base
-        appliedBufferMs = (base - arrivalMins.minOf { it[1] }).toInt()
-        handler.postAtTime({ action() }, token, base + tsMs)
+        val at = clock.due(tsMs, SystemClock.uptimeMillis(), bufferMs)
+        handler.postAtTime({ action() }, token, at)
     }
 
     /** The wait in effect right now, buffer plus extra (it moves towards [bufferMs] gently), for measuring a camera's own lag. */
-    @Volatile var appliedBufferMs: Int = 0
-        private set
+    val appliedBufferMs: Int get() = clock.appliedMs
 
     /** How long frames now wait between arriving and being shown, at best (the camera buffer plus extra delay). */
     val bufferMs: Int get() = latencyMs + extraDelayMs
 
     private fun resetAll() {
         handler.removeCallbacksAndMessages(token)
-        clockBase = null
-        arrivalMins.clear()
+        clock.reset()
         sound.clear()
         releaseVideoDecoder()
         releaseAudioDecoder()

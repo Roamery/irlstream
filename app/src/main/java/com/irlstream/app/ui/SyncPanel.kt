@@ -68,7 +68,7 @@ fun SyncPanel(controller: StreamController, modifier: Modifier, onClose: () -> U
             color = Color(0xFF81C784),
             fontSize = small,
         )
-        val slots = controller.cameraSlots
+        val slots = controller.cameras.slots
         if (slots.isEmpty()) Text("No external cameras", color = Color.LightGray, fontSize = small)
         for (slot in slots) CameraSyncRow(controller, slot)
         Text(

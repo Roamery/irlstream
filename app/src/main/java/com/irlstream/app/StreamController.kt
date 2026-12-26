@@ -21,8 +21,6 @@ import com.irlstream.app.chat.TwitchSession
 import android.view.Surface
 import com.irlstream.app.ingest.INGEST_SAMPLE_RATE
 import com.irlstream.app.ingest.IngestVideoSource
-import com.irlstream.app.ingest.LocalAddresses
-import com.irlstream.app.ingest.RtmpServer
 import com.irlstream.app.state.BackgroundState
 import com.irlstream.app.state.Blackout
 import com.irlstream.app.state.LiveState
@@ -43,7 +41,7 @@ class StreamController(private val context: Context) {
     private var stream: GenericStream? = null
     private var previewView: SurfaceView? = null
     /** Lines the phone camera and mic up with the external cameras. */
-    val sync by lazy { com.irlstream.app.sync.CameraSync(context) { cameraSlots } }
+    val sync by lazy { com.irlstream.app.sync.CameraSync(context) { cameras.slots } }
     val mic = PhoneMic(sync)
 
     var settings by mutableStateOf(SettingsStore.load(context))
@@ -78,21 +76,15 @@ class StreamController(private val context: Context) {
         onMessage = { statusText = it },
     )
 
-    // --- External cameras: RTMP ingest, one stream key and decoder each; DJI ones also over Bluetooth ---
-    /** One per camera in settings, same order. */
-    var cameraSlots by mutableStateOf<List<CameraSlot>>(emptyList())
-        private set
-    var ingestError by mutableStateOf("")
-        private set
-    private var rtmpServer: RtmpServer? = null
-    private var serverPort: Int? = null
+    /** External cameras: RTMP ingest, one stream key and decoder each; DJI ones also over Bluetooth. */
+    val cameras: ExternalCameras = ExternalCameras(context, settings = { settings }, muted = { muted }, onMessage = { statusText = it })
     /** The stream's ingest input Surface while the ingest video source runs. */
     private var ingestSurface: Surface? = null
     private val router = VideoRouter<Surface>(
-        cameras = { cameraSlots.map { it.id } },
-        target = { id -> cameraSlots.firstOrNull { it.id == id }?.let(::targetSurface) },
+        cameras = { cameras.slots.map { it.id } },
+        target = { id -> cameras.slot(id)?.let(::targetSurface) },
         move = { id, surface, done ->
-            cameraSlots.firstOrNull { it.id == id }?.pipeline?.setOutput(surface, done?.let { { main.post(it) } })
+            cameras.slot(id)?.pipeline?.setOutput(surface, done?.let { { main.post(it) } })
                 ?: done?.invoke()
         },
     )
@@ -128,7 +120,7 @@ class StreamController(private val context: Context) {
             },
             release = { surface ->
                 // Wait (briefly) until every decoder has let go of the Surface, so the phone camera can take it.
-                val slots = cameraSlots
+                val slots = cameras.slots
                 val latch = java.util.concurrent.CountDownLatch(slots.size)
                 slots.forEach { it.pipeline.leave(surface) { latch.countDown() } }
                 if (!latch.await(1, java.util.concurrent.TimeUnit.SECONDS)) Log.w(TAG, "Decoders slow to leave the stream surface")
@@ -138,29 +130,13 @@ class StreamController(private val context: Context) {
     }
     private val ingestAudioSource by lazy { BufferAudioSource() }
 
-    val activeSlot: CameraSlot? get() = settings.activeCamera?.let { cam -> cameraSlots.firstOrNull { it.id == cam.id } }
+    private val activeSlot: CameraSlot? get() = cameras.active
     val ingestConnected: Boolean get() = activeSlot?.connected == true
     val ingestInfo: String get() = activeSlot?.info.orEmpty()
     val usingIngest: Boolean get() = settings.videoInput == VideoInput.RTMP && settings.rtmpServerEnabled && activeSlot != null
 
-    /** The RTMP URL a DJI camera should publish to: its custom URL, else this phone's server (hotspot address first). */
-    fun djiRtmpUrl(cam: ExternalCamera, s: AppSettings = settings): String? {
-        if (cam.customUrl.isNotBlank()) return cam.customUrl.trim()
-        val addresses = LocalAddresses.ipv4()
-        val chosen = addresses.firstOrNull { it.first == s.djiInterface }
-            ?: addresses.firstOrNull { it.first != "wlan0" }
-            ?: addresses.firstOrNull()
-            ?: return null
-        return "rtmp://${chosen.second}:${s.rtmpServerPort}/live/${cam.streamKey}"
-    }
-
-    /** URLs to type into a (non-DJI) camera, one per local network (Wi-Fi, hotspot). */
-    fun ingestUrls(cam: ExternalCamera, s: AppSettings = settings): List<String> = LocalAddresses.ipv4().map { (_, ip) ->
-        "rtmp://$ip:${s.rtmpServerPort}/live/${cam.streamKey}"
-    }
-
     fun startDjiCamera(id: String) {
-        val slot = cameraSlots.firstOrNull { it.id == id } ?: return
+        val slot = cameras.slot(id) ?: return
         val s = settings
         if (!slot.camera.isDji || s.djiWifiSsid.isBlank()) {
             statusText = "Set up the DJI camera's Wi-Fi in settings first"
@@ -183,7 +159,7 @@ class StreamController(private val context: Context) {
     }
 
     fun stopDjiCamera(id: String) {
-        cameraSlots.firstOrNull { it.id == id }?.stopDji()
+        cameras.slot(id)?.stopDji()
     }
 
     /** The scene on air shows this camera or uses its sound. */
@@ -223,30 +199,6 @@ class StreamController(private val context: Context) {
         if (next !== settings) updateSettings(next)
     }
 
-    /** Creates and releases camera slots to match settings, and tells the RTMP server which keys go where. */
-    private fun syncCameras() {
-        val s = settings
-        val old = cameraSlots.associateBy { it.id }
-        val slots = s.cameras.map { cam ->
-            old[cam.id]?.also { it.camera = cam } ?: CameraSlot(
-                context = context,
-                camera = cam,
-                latencyMs = s.ingestLatencyMs,
-                settings = { settings },
-                rtmpUrl = { djiRtmpUrl(it) },
-                onMessage = { statusText = it },
-            ).also { it.pipeline.muted = muted }
-        }
-        val kept = slots.map { it.id }.toSet()
-        old.values.filter { it.id !in kept }.forEach { it.release() }
-        router.retain(kept)
-        slots.forEach { it.pipeline.latencyMs = s.ingestLatencyMs }
-        cameraSlots = slots
-        rtmpServer?.sinks = sinkMap()
-    }
-
-    private fun sinkMap() = cameraSlots.associate { it.camera.streamKey.trim() to it.pipeline }
-
     /**
      * The camera whose sound goes on air, or null for the phone microphone. A scene follows its background
      * unless it picks the phone mic or a camera; a camera that no longer exists falls back to the background.
@@ -254,7 +206,7 @@ class StreamController(private val context: Context) {
     private fun audioSlot(): CameraSlot? {
         val choice = settings.activeScene?.audio
         if (choice == AUDIO_PHONE_MIC) return null
-        cameraSlots.firstOrNull { it.id == choice }?.let { return it }
+        choice?.let(cameras::slot)?.let { return it }
         return if (usingIngest && settings.ingestAudio) activeSlot else null
     }
 
@@ -277,7 +229,7 @@ class StreamController(private val context: Context) {
     /** Hands the on-air camera's sound to the stream and points every decoder at its Surface; then [then]. */
     private fun routeVideo(then: (() -> Unit)? = null) {
         val audio = audioSlot()
-        for (slot in cameraSlots) {
+        for (slot in cameras.slots) {
             slot.pipeline.audioOut = if (slot === audio) { pcm -> ingestAudioSource.setBuffer(pcm) } else null
         }
         router.route(then)
@@ -304,8 +256,7 @@ class StreamController(private val context: Context) {
             phone.findLenses()
             settings = settings.withSceneInput()
             (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, main)
-            syncCameras()
-            applyServer()
+            applyCameras()
             phone.closeUnwanted()
             applyInput()
             picture.apply()
@@ -381,7 +332,7 @@ class StreamController(private val context: Context) {
 
     /** Something that must keep going when the phone is locked or the app is left. */
     val needsBackground: Boolean
-        get() = live.wanted || cameraSlots.any { it.djiWanted || it.connected }
+        get() = live.wanted || cameras.slots.any { it.djiWanted || it.connected }
 
     private val keepAlive = Handler(Looper.getMainLooper())
     private var background = BackgroundState.OFF
@@ -420,7 +371,7 @@ class StreamController(private val context: Context) {
     /** Stop in the notification: end the stream and every camera. The service stops itself. */
     fun stopEverything() {
         live.stop()
-        cameraSlots.filter { it.djiWanted }.forEach { stopDjiCamera(it.id) }
+        cameras.slots.filter { it.djiWanted }.forEach { stopDjiCamera(it.id) }
         background = BackgroundState.STOPPED_BY_USER
     }
 
@@ -443,8 +394,7 @@ class StreamController(private val context: Context) {
             newSettings.blackoutMediaPath != old.blackoutMediaPath || newSettings.blackoutFill != old.blackoutFill
         twitch.settingsChanged(old)
         val s = stream ?: return
-        syncCameras()
-        applyServer()
+        applyCameras()
         phone.closeUnwanted()
         applyInput()
         phone.applyLens(isSource = s.videoSource === phone.source)
@@ -458,22 +408,9 @@ class StreamController(private val context: Context) {
         }
     }
 
-    /** Runs the RTMP server while it is enabled; restarts it when the port changes. */
-    private fun applyServer() {
-        val wanted = if (settings.rtmpServerEnabled) settings.rtmpServerPort else null
-        if (wanted == serverPort) return
-        rtmpServer?.stop()
-        rtmpServer = null
-        serverPort = null
-        ingestError = ""
-        if (wanted == null) return
-        try {
-            rtmpServer = RtmpServer(wanted, sinkMap()).also { it.start() }
-            serverPort = wanted
-        } catch (e: Exception) {
-            Log.w(TAG, "Cannot start RTMP server", e)
-            ingestError = "RTMP server cannot use port $wanted"
-        }
+    private fun applyCameras() {
+        cameras.apply()
+        router.retain(cameras.slots.map { it.id }.toSet())
     }
 
     /** Points the stream at the phone camera + mic or at the ingest's decoded video + audio. */
@@ -576,7 +513,7 @@ class StreamController(private val context: Context) {
     fun toggleMute() {
         muted = !muted
         mic.setMuted(muted)
-        cameraSlots.forEach { it.pipeline.muted = muted }
+        cameras.slots.forEach { it.pipeline.muted = muted }
         picture.applyCover()
     }
 
@@ -586,12 +523,8 @@ class StreamController(private val context: Context) {
         phone.release()
         picture.release()
         (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
-        rtmpServer?.stop()
-        rtmpServer = null
-        serverPort = null
         stream?.release()
         stream = null
-        cameraSlots.forEach { it.release() }
-        cameraSlots = emptyList()
+        cameras.release()
     }
 }

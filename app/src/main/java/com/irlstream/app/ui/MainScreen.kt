@@ -165,7 +165,7 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // Cameras this scene uses, and any other that is running, so it can still be stopped.
-            val djiSlots = controller.cameraSlots.filter {
+            val djiSlots = controller.cameras.slots.filter {
                 it.camera.isDji && (controller.sceneUses(it.id) || it.djiWanted || it.djiState.busy)
             }
             if (djiSlots.isNotEmpty()) {
@@ -203,7 +203,7 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
                     }
                 }
             }
-            if (controller.settings.rtmpServerEnabled && controller.cameraSlots.isNotEmpty()) {
+            if (controller.settings.rtmpServerEnabled && controller.cameras.slots.isNotEmpty()) {
                 RoundButton(onClick = { showSync = !showSync }) {
                     Icon(Icons.Filled.Sync, "Camera sync", tint = if (controller.sync.phoneDelayMs > 0) Color(0xFF81C784) else Color.White)
                 }
@@ -241,7 +241,7 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
         if (showSettings) {
             SettingsScreen(
                 initial = controller.settings,
-                djiUrlFor = { cam, s -> controller.djiRtmpUrl(cam, s) },
+                djiUrlFor = { cam, s -> controller.cameras.djiRtmpUrl(cam, s) },
                 controller = controller,
                 onSave = {
                     controller.updateSettings(it)
@@ -417,16 +417,16 @@ private fun StatusPanel(controller: StreamController, modifier: Modifier) {
             }
         }
         if (controller.usingIngest) {
-            val slot = controller.activeSlot
+            val slot = controller.cameras.active
             if (slot != null && slot.connected) {
                 Text("${slot.camera.name}: ${slot.info}", color = Color(0xFF81C784), fontSize = small)
             } else if (slot != null) {
                 Text("Waiting for ${slot.camera.name} on", color = Color(0xFFFFC107), fontSize = small)
-                for (url in controller.ingestUrls(slot.camera)) Text(url, color = Color.White, fontSize = small)
+                for (url in controller.cameras.ingestUrls(slot.camera)) Text(url, color = Color.White, fontSize = small)
             }
         }
-        if (controller.ingestError.isNotEmpty()) {
-            Text(controller.ingestError, color = Color(0xFFFF5252), fontSize = small)
+        if (controller.cameras.serverError.isNotEmpty()) {
+            Text(controller.cameras.serverError, color = Color(0xFFFF5252), fontSize = small)
         }
         if (controller.statusText.isNotEmpty()) {
             Text(controller.statusText, color = Color(0xFFFFC107), fontSize = small)
