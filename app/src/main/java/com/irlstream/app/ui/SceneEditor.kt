@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.irlstream.app.AUDIO_PHONE_MIC
 import com.irlstream.app.LayerKind
+import com.irlstream.app.MediaImport
 import com.irlstream.app.state.LiveState
 import com.irlstream.app.Scene
 import com.irlstream.app.SceneLayer
@@ -431,8 +432,9 @@ private fun AddSourceButton(controller: StreamController, state: SceneEditorStat
         state.record(controller)
         controller.saveScene(now.copy(layers = now.layers + layer))
     }
+    val context = androidx.compose.ui.platform.LocalContext.current
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        val path = uri?.let { controller.importImage(it) } ?: return@rememberLauncherForActivityResult
+        val path = uri?.let { MediaImport.image(context, it) } ?: return@rememberLauncherForActivityResult
         add(SceneLayer(kind = LayerKind.IMAGE, imagePath = path, x = 60f, y = 10f, size = 20f))
     }
     Box {

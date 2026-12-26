@@ -308,9 +308,10 @@ private fun VideoTab(s: AppSettings, controller: com.irlstream.app.StreamControl
 @Composable
 private fun BlackoutSection(s: AppSettings, controller: com.irlstream.app.StreamController, update: (AppSettings) -> Unit) {
     var error by remember { mutableStateOf("") }
+    val context = LocalContext.current
     val onPicked = { uri: android.net.Uri? ->
         if (uri != null) {
-            val imported = controller.importBlackoutMedia(uri)
+            val imported = com.irlstream.app.MediaImport.blackout(context, uri)
             if (imported == null) {
                 error = "Could not read that file."
             } else {

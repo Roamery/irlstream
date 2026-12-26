@@ -247,78 +247,22 @@ class StreamController(private val context: Context) : ConnectChecker {
     }
 
     fun addScene(): Scene {
-        val scene = Scene(name = "Scene ${settings.scenes.size + 1}", cameraId = settings.activeScene?.cameraId)
-        updateSettings(settings.copy(scenes = settings.scenes + scene, activeSceneId = scene.id))
+        val (next, scene) = settings.addScene()
+        updateSettings(next)
         return scene
     }
 
-    /** A copy right after the original; what is on air stays. */
-    fun duplicateScene(id: String) {
-        val index = settings.scenes.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val original = settings.scenes[index]
-        val copy = original.copy(
-            id = java.util.UUID.randomUUID().toString(),
-            name = "${original.name} copy",
-            layers = original.layers.map { it.copy(id = java.util.UUID.randomUUID().toString()) },
-        )
-        updateSettings(settings.copy(scenes = settings.scenes.toMutableList().apply { add(index + 1, copy) }))
-    }
+    fun duplicateScene(id: String) = updateIfChanged(settings.duplicateScene(id))
 
-    fun moveScene(id: String, delta: Int) {
-        val list = settings.scenes.toMutableList()
-        val from = list.indexOfFirst { it.id == id }
-        if (from < 0) return
-        list.add((from + delta).coerceIn(0, list.lastIndex), list.removeAt(from))
-        updateSettings(settings.copy(scenes = list))
-    }
+    fun moveScene(id: String, delta: Int) = updateIfChanged(settings.moveScene(id, delta))
 
-    /** Undo in the editor: puts an earlier scene list back. The scene on air stays on air if it is in that list. */
-    fun restoreScenes(scenes: List<Scene>, activeId: String?) {
-        val current = settings.activeScene?.id
-        val active = if (scenes.any { it.id == current }) current else activeId
-        updateSettings(settings.copy(scenes = scenes, activeSceneId = active))
-    }
+    fun restoreScenes(scenes: List<Scene>, activeId: String?) = updateSettings(settings.restoreScenes(scenes, activeId))
 
-    fun deleteScene(id: String) {
-        if (settings.scenes.size <= 1) return
-        val rest = settings.scenes.filter { it.id != id }
-        val active = if (settings.activeScene?.id == id) rest.first().id else settings.activeSceneId
-        updateSettings(settings.copy(scenes = rest, activeSceneId = active))
-    }
+    fun deleteScene(id: String) = updateIfChanged(settings.deleteScene(id))
 
-    /** Copies a picked image into app storage, so the scene keeps it. Returns the stored file's path. */
-    fun importImage(uri: Uri): String? = runCatching {
-        val dir = java.io.File(context.filesDir, "images").apply { mkdirs() }
-        val file = java.io.File(dir, "${java.util.UUID.randomUUID()}.img")
-        context.contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use { input.copyTo(it) } }
-        file.absolutePath
-    }.onFailure { Log.w(TAG, "Cannot import image", it) }.getOrNull()
-
-    /**
-     * Copies a picked picture, GIF or video for blackout into app storage (with the scene images, so backups
-     * include it). Returns the stored path and whether it is a video.
-     */
-    fun importBlackoutMedia(uri: Uri): Pair<String, BlackoutMediaKind>? = runCatching {
-        val type = context.contentResolver.getType(uri).orEmpty()
-        val kind = if (type.startsWith("video/")) BlackoutMediaKind.VIDEO else BlackoutMediaKind.IMAGE
-        val dir = java.io.File(context.filesDir, "images").apply { mkdirs() }
-        val file = java.io.File(dir, "blackout-${java.util.UUID.randomUUID()}.${if (kind == BlackoutMediaKind.VIDEO) "video" else "img"}")
-        context.contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use { input.copyTo(it) } }
-        file.absolutePath to kind
-    }.onFailure { Log.w(TAG, "Cannot import blackout media", it) }.getOrNull()
-
-    /** Background and audio follow the scene on air: its camera (or the phone), and RTMP server on when needed. */
-    private fun withSceneInput(s: AppSettings): AppSettings {
-        val synced = s.withScenesSynced()
-        val scene = synced.activeScene ?: return synced
-        val usesCameras = scene.cameraId != null || scene.layers.any { it.kind == LayerKind.CAMERA && it.visible }
-        return synced.copy(
-            activeSceneId = scene.id,
-            videoInput = if (scene.cameraId == null) VideoInput.PHONE else VideoInput.RTMP,
-            activeCameraId = scene.cameraId ?: synced.activeCameraId,
-            rtmpServerEnabled = synced.rtmpServerEnabled || usesCameras,
-        )
+    /** A scene edit that could not apply returns the settings unchanged: nothing to save then. */
+    private fun updateIfChanged(next: AppSettings) {
+        if (next !== settings) updateSettings(next)
     }
 
     /** Creates and releases camera slots to match settings, and tells the RTMP server which keys go where. */
@@ -786,7 +730,7 @@ class StreamController(private val context: Context) : ConnectChecker {
                 getGlInterface().setAspectRatioMode(com.pedro.encoder.utils.gl.AspectRatioMode.Adjust)
             }
             lenses = CameraLenses.backLenses(context)
-            settings = withSceneInput(settings)
+            settings = settings.withSceneInput()
             (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, main)
             syncCameras()
             applyServer()
@@ -1088,7 +1032,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     }
 
     fun updateSettings(requested: AppSettings) {
-        val newSettings = withSceneInput(requested)
+        val newSettings = requested.withSceneInput()
         val old = settings
         val needsRestart = newSettings.resolution != old.resolution ||
             newSettings.fps != old.fps || newSettings.codec != old.codec
