@@ -189,7 +189,7 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            RoundButton(onClick = { showSettings = true }, enabled = controller.liveState == LiveState.OFFLINE) {
+            RoundButton(onClick = { showSettings = true }, enabled = controller.live.state == LiveState.OFFLINE) {
                 Icon(Icons.Filled.Settings, "Settings", tint = Color.White)
             }
             if (!controller.usingIngest) {
@@ -344,7 +344,7 @@ private fun DjiButton(controller: StreamController, slot: CameraSlot) {
 
 @Composable
 private fun LiveButton(controller: StreamController) {
-    val state = controller.liveState
+    val state = controller.live.state
     val color = when (state) {
         LiveState.OFFLINE -> Color(0xFF444444)
         LiveState.CONNECTING, LiveState.RECONNECTING -> Color(0xFFE0A000)
@@ -382,8 +382,8 @@ private fun StatusPanel(controller: StreamController, modifier: Modifier) {
     ) {
         val profile = controller.settings.selected
         Text(profile?.name ?: "No stream", color = Color.White, fontSize = small, fontWeight = FontWeight.Bold)
-        if (controller.liveState == LiveState.LIVE && controller.liveSinceMs > 0) {
-            val seconds = (now - controller.liveSinceMs) / 1000
+        if (controller.live.state == LiveState.LIVE && controller.live.sinceMs > 0) {
+            val seconds = (now - controller.live.sinceMs) / 1000
             Text(
                 "LIVE %d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60),
                 color = Color(0xFFFF5252),
@@ -402,12 +402,12 @@ private fun StatusPanel(controller: StreamController, modifier: Modifier) {
                 fontWeight = FontWeight.Bold,
             )
         }
-        if (controller.liveState != LiveState.OFFLINE) {
-            val target = if (controller.targetKbps > 0) " (target ${controller.targetKbps})" else ""
-            Text("${controller.sendKbps} kbps$target", color = Color.White, fontSize = small)
-            if (controller.rttMs > 0) Text("RTT ${controller.rttMs} ms", color = Color.White, fontSize = small)
+        if (controller.live.state != LiveState.OFFLINE) {
+            val target = if (controller.live.targetKbps > 0) " (target ${controller.live.targetKbps})" else ""
+            Text("${controller.live.sendKbps} kbps$target", color = Color.White, fontSize = small)
+            if (controller.live.rttMs > 0) Text("RTT ${controller.live.rttMs} ms", color = Color.White, fontSize = small)
         }
-        for (link in controller.links) {
+        for (link in controller.live.links) {
             Row {
                 Text(
                     "${link.name}: ${link.kbps} kbps · ${link.rttMs} ms · ${link.inFlight} in flight",

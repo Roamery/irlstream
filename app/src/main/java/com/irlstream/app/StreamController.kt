@@ -2,7 +2,6 @@ package com.irlstream.app
 
 import android.content.Context
 import android.hardware.display.DisplayManager
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -11,10 +10,10 @@ import android.view.SurfaceView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.irlstream.app.abr.AdaptiveBitrate
 import com.irlstream.app.scene.LiveStats
 import com.irlstream.app.scene.ScenePicture
 import com.irlstream.app.audio.PhoneMic
+import com.irlstream.app.live.LiveSession
 import com.irlstream.app.video.PhoneCameras
 import com.irlstream.app.video.Orientation
 import com.irlstream.app.video.VideoRouter
@@ -24,35 +23,22 @@ import com.irlstream.app.ingest.INGEST_SAMPLE_RATE
 import com.irlstream.app.ingest.IngestVideoSource
 import com.irlstream.app.ingest.LocalAddresses
 import com.irlstream.app.ingest.RtmpServer
-import com.irlstream.app.srtla.LinkStats
-import com.irlstream.app.srtla.SrtlaClient
-import com.irlstream.app.srtla.SrtlaClientListener
 import com.irlstream.app.state.BackgroundState
 import com.irlstream.app.state.Blackout
-import com.irlstream.app.state.Connection
 import com.irlstream.app.state.LiveState
-import com.irlstream.app.state.attempt
-import com.irlstream.app.state.canFail
-import com.irlstream.app.state.liveState
-import com.irlstream.app.state.retrying
-import com.irlstream.app.state.succeeded
-import com.irlstream.app.state.wanted
-import com.pedro.common.ConnectChecker
 import com.pedro.common.VideoCodec
 import com.pedro.encoder.input.sources.audio.BufferAudioSource
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.generic.GenericStream
-import com.pedro.library.util.QueueAwareBitrateAdapter
 
 private const val TAG = "stream"
-private const val MIN_VIDEO_BITRATE = 250_000
 
 /**
  * Owns the capture/encode/transport pipeline. RootEncoder's GenericStream does OpenGL preview,
  * MediaCodec encoding and RTMP/SRT with swappable video/audio sources (phone camera + mic, or the
  * RTMP ingest from an external camera); this class adds SRTLA bonding, adaptive bitrate and reconnects.
  */
-class StreamController(private val context: Context) : ConnectChecker {
+class StreamController(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private var stream: GenericStream? = null
     private var previewView: SurfaceView? = null
@@ -62,25 +48,26 @@ class StreamController(private val context: Context) : ConnectChecker {
 
     var settings by mutableStateOf(SettingsStore.load(context))
         private set
-    private var connection by mutableStateOf<Connection<Attempt>>(Connection.Offline)
-    val liveState: LiveState get() = connection.liveState
     var statusText by mutableStateOf("")
         private set
-    var sendKbps by mutableStateOf(0L)
-        private set
-    var targetKbps by mutableStateOf(0L)
-        private set
-    var rttMs by mutableStateOf(0)
-        private set
-    var links by mutableStateOf<List<LinkStats>>(emptyList())
-        private set
+    /** The connection to the receiver. */
+    val live: LiveSession = LiveSession(
+        context,
+        stream = { stream },
+        settings = { settings },
+        prepare = { prepare() },
+        startStream = { startStream(it) },
+        afterStop = {
+            releaseIfGlStopped()
+            syncMicMeter()
+        },
+        onStatus = { statusText = it },
+    )
     var muted by mutableStateOf(false)
         private set
     private var blackout by mutableStateOf<Blackout>(Blackout.Off)
     /** The blackout button is on: viewers don't see the scene that was on air; everything stays connected. */
     val videoBlackedOut: Boolean get() = blackout.active
-    var liveSinceMs by mutableStateOf(0L)
-        private set
     private val orientation = Orientation(context)
     /** The phone's own cameras: which run, the lens, zoom and torch. */
     val phone = PhoneCameras(
@@ -119,7 +106,7 @@ class StreamController(private val context: Context) : ConnectChecker {
             usingIngest = { usingIngest },
             blackout = { blackout },
             muted = { muted },
-            stats = { LiveStats(liveState == LiveState.OFFLINE, liveSinceMs, sendKbps, rttMs, twitch.viewers, ingestInfo) },
+            stats = { LiveStats(live.state == LiveState.OFFLINE, live.sinceMs, live.sendKbps, live.rttMs, twitch.viewers, ingestInfo) },
             phone = phone,
             orientation = orientation,
             sync = sync,
@@ -304,75 +291,10 @@ class StreamController(private val context: Context) : ConnectChecker {
         routeVideo()
     }
 
-    /** One full try at reaching the receiver, with everything that exists only for it. */
-    private inner class Attempt : SrtlaClientListener {
-        /** Between adaptive bitrate and the encoder. */
-        val calmBitrate = com.irlstream.app.abr.CalmBitrate { stream?.setVideoBitrateOnFly(it) }
-            .apply { setTarget(settings.bitrateKbps * 1000) }
-        /** RTMP only. */
-        var rtmpAdapter: QueueAwareBitrateAdapter? = null
-        /** SRT and SRTLA only: the tunnel RootEncoder sends through, and what it needs once that is up. */
-        private var srtla: SrtlaClient? = null
-        private var srtUri: Uri? = null
-        private var abr: AdaptiveBitrate? = null
-        val tunnelled: Boolean get() = srtla != null
-
-        private val current: Boolean get() = connection.attempt === this
-
-        fun startSrt(uri: Uri, host: String, port: Int, bonded: Boolean) {
-            srtUri = uri
-            srtla = SrtlaClient(context, passThrough = !bonded, listener = this).also { it.start(host, port) }
-        }
-
-        private val abrTick = object : Runnable {
-            override fun run() {
-                val client = srtla ?: return
-                val rtt = client.rttMs()
-                abr?.update(rtt, client.packetsInFlight().toDouble())
-                rttMs = rtt.toInt()
-                links = client.links()
-                main.postDelayed(this, 200)
-            }
-        }
-
-        override fun onSrtlaReady(localPort: Int) {
-            main.post {
-                if (!current || stream == null) return@post
-                val uri = srtUri ?: return@post
-                val path = uri.encodedPath.orEmpty()
-                val query = uri.encodedQuery?.let { "?$it" }.orEmpty()
-                val localUrl = "srt://127.0.0.1:$localPort$path$query"
-                Log.i(TAG, "SRT via local tunnel $localUrl")
-                if (settings.adaptiveBitrate) {
-                    abr = AdaptiveBitrate(settings.bitrateKbps * 1000) { bitrate ->
-                        main.post {
-                            if (!current) return@post
-                            calmBitrate.setTarget(bitrate)
-                            targetKbps = bitrate / 1000L
-                        }
-                    }
-                }
-                main.removeCallbacks(abrTick)
-                main.post(abrTick)
-                startStream(localUrl)
-            }
-        }
-
-        override fun onSrtlaError(message: String) {
-            main.post { if (current) handleFailure(message) }
-        }
-
-        fun close() {
-            main.removeCallbacks(abrTick)
-            srtla?.stop()
-            srtla = null
-        }
-    }
-
     fun attachView(view: SurfaceView) {
         previewView = view
         if (stream == null) {
-            stream = GenericStream(context, this, phone.source, mic.source).apply {
+            stream = GenericStream(context, live, phone.source, mic.source).apply {
                 getGlInterface().autoHandleOrientation = true
                 // Keep drawing when the background has no new frames, so layers (other cameras) stay live.
                 getGlInterface().setForceRender(true, 30)
@@ -459,13 +381,13 @@ class StreamController(private val context: Context) : ConnectChecker {
 
     /** Something that must keep going when the phone is locked or the app is left. */
     val needsBackground: Boolean
-        get() = connection.wanted || cameraSlots.any { it.djiWanted || it.connected }
+        get() = live.wanted || cameraSlots.any { it.djiWanted || it.connected }
 
     private val keepAlive = Handler(Looper.getMainLooper())
     private var background = BackgroundState.OFF
 
     /** Twitch chat on the phone screen, sign-in and the viewer count. */
-    val twitch = TwitchSession(context, settings = { settings }, live = { connection.wanted })
+    val twitch = TwitchSession(context, settings = { settings }, live = { live.wanted })
 
     private val keepAliveTick = object : Runnable {
         override fun run() {
@@ -497,7 +419,7 @@ class StreamController(private val context: Context) : ConnectChecker {
 
     /** Stop in the notification: end the stream and every camera. The service stops itself. */
     fun stopEverything() {
-        goOffline()
+        live.stop()
         cameraSlots.filter { it.djiWanted }.forEach { stopDjiCamera(it.id) }
         background = BackgroundState.STOPPED_BY_USER
     }
@@ -601,7 +523,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     }
 
     fun toggleLive() {
-        if (connection.wanted) goOffline() else goLive()
+        if (live.wanted) live.stop() else goLive()
     }
 
     private fun goLive() {
@@ -615,46 +537,7 @@ class StreamController(private val context: Context) : ConnectChecker {
             return
         }
         background = background.userStartedSomething()
-        statusText = "Connecting…"
-        connect(url, again = false)
-    }
-
-    private fun connect(url: String, again: Boolean) {
-        val s = stream ?: return
-        val attempt = Attempt()
-        connection = Connection.Connecting(attempt, again)
-        if (!s.isStreaming && !s.isOnPreview && !prepare()) {
-            abortLive("Encoder setup failed")
-            return
-        }
-        val uri = Uri.parse(url)
-        when (uri.scheme?.lowercase()) {
-            "rtmp", "rtmps" -> {
-                // Follows the send queue, not the measured bitrate: a calm (or blacked out) picture needs little, and
-                // taking that for a slow connection would leave it blurry when things start moving again.
-                val audio = settings.audioBitrateKbps * 1000
-                if (settings.adaptiveBitrate) {
-                    attempt.rtmpAdapter = QueueAwareBitrateAdapter(settings.bitrateKbps * 1000 + audio) { bitrate ->
-                        attempt.calmBitrate.setTarget((bitrate - audio).coerceAtLeast(MIN_VIDEO_BITRATE))
-                    }
-                }
-                s.getStreamClient().setReTries(1000)
-                startStream(url)
-            }
-            "srt", "srtla" -> startSrt(attempt, uri, bonded = uri.scheme.equals("srtla", true))
-            else -> abortLive("Unsupported URL. Use rtmp://, rtmps://, srt:// or srtla://")
-        }
-    }
-
-    private fun startSrt(attempt: Attempt, uri: Uri, bonded: Boolean) {
-        val host = uri.host
-        val port = uri.port
-        if (host.isNullOrEmpty() || port <= 0) {
-            abortLive("SRT URL needs host and port, like srt://host:9000")
-            return
-        }
-        statusText = if (bonded) "Bonding networks…" else "Connecting SRT…"
-        attempt.startSrt(uri, host, port, bonded)
+        live.start(url)
     }
 
     /** With the screen off, connecting again also starts the GL pipeline again, so the scene has to come back. */
@@ -670,54 +553,6 @@ class StreamController(private val context: Context) : ConnectChecker {
             gl.setIsPortrait(false)
             gl.setCameraOrientation(if (orientation.landscape() == 0) 270 else 90)
         }
-    }
-
-    /** Going live cannot work as set up: back to offline with the reason shown (not stuck on "Connecting"). */
-    private fun abortLive(reason: String) {
-        Log.w(TAG, "Cannot go live: $reason")
-        goOffline()
-        statusText = reason
-    }
-
-    /** Stops sending and closes the attempt; [next] says whether another one follows. */
-    private fun closeAttempt(next: Connection<Attempt>) {
-        val attempt = connection.attempt
-        connection = next // first, so anything the closing sets off is recognised as old news
-        stream?.let { if (it.isStreaming) it.stopStream() }
-        releaseIfGlStopped()
-        syncMicMeter()
-        attempt?.close()
-    }
-
-    private fun goOffline() {
-        // Only what belongs to being live: camera routing and other work also waits in this handler.
-        main.removeCallbacks(reconnect)
-        closeAttempt(Connection.Offline)
-        statusText = ""
-        links = emptyList()
-        sendKbps = 0
-        targetKbps = 0
-        liveSinceMs = 0
-    }
-
-    private fun handleFailure(reason: String) {
-        Log.w(TAG, "Failure: $reason")
-        if (!connection.canFail) return
-        val url = settings.selected?.url?.trim().orEmpty()
-        val isRtmp = url.startsWith("rtmp", ignoreCase = true)
-        if (isRtmp && stream?.getStreamClient()?.reTry(5000, reason, null) == true) {
-            connection = connection.retrying()
-            statusText = "Reconnecting: $reason"
-            return
-        }
-        closeAttempt(Connection.WaitingToRestart)
-        statusText = "Reconnecting in 5 s: $reason"
-        main.removeCallbacks(reconnect)
-        main.postDelayed(reconnect, 5000)
-    }
-
-    private val reconnect: Runnable = Runnable {
-        if (connection == Connection.WaitingToRestart) connect(settings.selected?.url?.trim().orEmpty(), again = true)
     }
 
     /** The scene blackout puts on air, if that is the setting and the scene still exists. */
@@ -746,7 +581,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     }
 
     fun release() {
-        goOffline()
+        live.stop()
         stopPreview()
         phone.release()
         picture.release()
@@ -759,47 +594,4 @@ class StreamController(private val context: Context) : ConnectChecker {
         cameraSlots.forEach { it.release() }
         cameraSlots = emptyList()
     }
-
-    override fun onConnectionStarted(url: String) {}
-
-    override fun onConnectionSuccess() {
-        main.post {
-            connection = connection.succeeded()
-            val live = connection as? Connection.Live ?: return@post
-            live.attempt.calmBitrate.onConnected()
-            statusText = ""
-            if (liveSinceMs == 0L) liveSinceMs = System.currentTimeMillis()
-        }
-    }
-
-    override fun onConnectionFailed(reason: String) {
-        main.post { handleFailure(reason) }
-    }
-
-    override fun onNewBitrate(bitrate: Long) {
-        main.post {
-            if (!connection.wanted) return@post
-            sendKbps = bitrate / 1000
-            connection.attempt?.calmBitrate?.onMeasured((bitrate.toInt() - settings.audioBitrateKbps * 1000).coerceAtLeast(0))
-        }
-    }
-
-    override fun onStreamingStats(report: com.pedro.common.StreamingStatsReport) {
-        main.post { connection.attempt?.takeIf { !it.tunnelled }?.rtmpAdapter?.onStreamingStats(report) }
-    }
-
-    override fun onDisconnect() {
-        main.post {
-            if (connection is Connection.Live) handleFailure("Disconnected")
-        }
-    }
-
-    override fun onAuthError() {
-        main.post {
-            goOffline() // clears the text, so the reason goes after it
-            statusText = "Authentication failed: check the stream key"
-        }
-    }
-
-    override fun onAuthSuccess() {}
 }

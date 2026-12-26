@@ -253,7 +253,7 @@ fun SceneEditor(controller: StreamController, state: SceneEditorState, onClose: 
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        if (controller.liveState != LiveState.OFFLINE) {
+                        if (controller.live.state != LiveState.OFFLINE) {
                             Text("LIVE", color = Color(0xFFFF5252), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                         IconButton(onClick = { state.undo(controller) }, enabled = state.canUndo) {
