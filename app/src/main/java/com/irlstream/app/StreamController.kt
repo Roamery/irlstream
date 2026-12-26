@@ -213,6 +213,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
                 ),
             )
         }
+        holdService = false
         slot.startDji()
     }
 
@@ -1037,6 +1038,13 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
             newSettings.fps != old.fps || newSettings.codec != old.codec
         settings = newSettings
         SettingsStore.save(context, newSettings)
+        // Blacked out with a scene, and another scene is going on air: cover it before anything switches.
+        if (videoBlackedOut && sceneBeforeBlackout != null && !leftBlackoutScene &&
+            newSettings.activeScene?.id != newSettings.blackoutSceneId
+        ) {
+            leftBlackoutScene = true
+            applyBlackout()
+        }
         // A replaced blackout file is no longer needed.
         old.blackoutMediaPath?.takeIf { it != newSettings.blackoutMediaPath }?.let { runCatching { java.io.File(it).delete() } }
         val blackoutChanged = newSettings.blackoutMode != old.blackoutMode ||
@@ -1140,7 +1148,12 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
             statusText = "No stream URL configured"
             return
         }
+        if (stream == null) {
+            statusText = "Allow the camera and microphone first"
+            return
+        }
         wantLive = true
+        holdService = false // going live again after Stop in the notification needs the background service
         liveState = LiveState.CONNECTING
         statusText = "Connecting…"
         connect(url)
@@ -1400,6 +1413,11 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     /** Blackout set to a scene: the scene that was on air before, to go back to afterwards. */
     private var sceneBeforeBlackout: String? = null
+    /**
+     * Another scene was put on air during a scene blackout, so the black cover is on until blackout ends. It stays even
+     * when the blackout scene is picked again: lifting it would show the old picture while that scene is being built.
+     */
+    private var leftBlackoutScene = false
 
     /** The scene blackout puts on air, if that is the setting and the scene still exists. */
     private val blackoutScene: Scene?
@@ -1407,6 +1425,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
 
     fun toggleBlackout() {
         videoBlackedOut = !videoBlackedOut
+        leftBlackoutScene = false
         if (videoBlackedOut) {
             blackoutScene?.let { scene ->
                 sceneBeforeBlackout = settings.activeScene?.id
@@ -1460,7 +1479,7 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
             }
         }
         if (!videoBlackedOut) return listOf(badge())
-        if (sceneBeforeBlackout != null) return if (muted) listOf(badge()) else emptyList()
+        if (sceneBeforeBlackout != null && !leftBlackoutScene) return if (muted) listOf(badge()) else emptyList()
         val path = settings.blackoutMediaPath
         if (settings.blackoutMode == BlackoutMode.MEDIA && path != null) {
             val media = com.irlstream.app.scene.BlackoutMedia.create(
@@ -1530,7 +1549,6 @@ class StreamController(private val context: Context) : ConnectChecker, SrtlaClie
         stream = null
         cameraSlots.forEach { it.release() }
         cameraSlots = emptyList()
-        sync.release()
     }
 
     override fun onConnectionStarted(url: String) {}

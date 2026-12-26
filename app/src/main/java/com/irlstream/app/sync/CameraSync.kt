@@ -201,6 +201,4 @@ class CameraSync(context: Context, private val slots: () -> List<CameraSlot>) {
             main.post { done(m) }
         }
     }
-
-    fun release() = worker.shutdown()
 }

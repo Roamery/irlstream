@@ -117,6 +117,8 @@ class TwitchChat {
                 while (live()) {
                     val line = r.readLine() ?: break
                     handle(line, signedIn, gen, ::cmd)
+                    // Joined: after the next drop, try again quickly.
+                    if (line.contains(":tmi.twitch.tv ROOMSTATE ")) backoffMs = 1000L
                 }
             } catch (e: Exception) {
                 if (live()) Log.w(TAG, "Chat connection lost: ${e.message}")

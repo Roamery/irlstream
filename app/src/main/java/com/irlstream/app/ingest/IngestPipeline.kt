@@ -69,6 +69,8 @@ class IngestPipeline(
     private val pendingAudio = ArrayDeque<AudioFrame>()
     private var audioRate = INGEST_SAMPLE_RATE
     private var audioChannels = 2
+    /** When a lost audio decoder may next be created again. */
+    private var audioRetryAt = 0L
 
     private class VideoFrame(val ptsMs: Long, val keyframe: Boolean, val data: ByteArray)
     private class AudioFrame(val ptsMs: Long, val data: ByteArray)
@@ -267,6 +269,7 @@ class IngestPipeline(
         videoCodec = null
         parameterSets = emptyList()
         audioConfig = null
+        audioRetryAt = 0L
         fps = 0.0
         measuredFps = 0.0
         measuredKbps = 0
@@ -453,7 +456,14 @@ class IngestPipeline(
     }
 
     private fun feedAudio(frame: AudioFrame) {
-        if (audioDecoder == null) return
+        if (audioDecoder == null) {
+            // Lost to an error: the camera sends its config only once, so create it again from the one we have.
+            val now = SystemClock.uptimeMillis()
+            if (audioConfig == null || now < audioRetryAt) return
+            audioRetryAt = now + 1000
+            createAudioDecoder()
+            if (audioDecoder == null) return
+        }
         pendingAudio.addLast(frame)
         if (pendingAudio.size > 100) pendingAudio.removeFirst()
         drainAudio()

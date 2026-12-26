@@ -2,6 +2,15 @@
 
 User-visible changes to IRL Stream, newest first, grouped by date.
 
+## 2026-12-26
+
+- Fixed blackout with "A scene" showing video when you switch or delete scenes during the blackout: the picture now stays black until you end the blackout.
+- Fixed a likely crash in camera sync after closing and reopening the app.
+- Fixed going live again after Stop in the notification running without the background service.
+- Fixed a camera's sound staying silent after an audio decoding error.
+- Fixed Twitch chat taking longer and longer to reconnect.
+- Fixed GO LIVE getting stuck on connecting before the camera and microphone are allowed.
+
 ## 2026-12-21
 
 - Fixed the real picture showing for a moment during blackout when muting or changing scenes.
