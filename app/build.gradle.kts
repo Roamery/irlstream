@@ -74,4 +74,6 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.0.4")
 
     testImplementation("junit:junit:4.13.2")
+    // The phone has org.json built in; unit tests need a real one
+    testImplementation("org.json:json:20240303")
 }

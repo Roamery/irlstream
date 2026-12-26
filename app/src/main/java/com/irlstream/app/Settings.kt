@@ -1,10 +1,7 @@
 package com.irlstream.app
 
-import android.content.Context
 import com.irlstream.app.dji.DjiModel
 import com.irlstream.app.dji.DjiStabilization
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.UUID
 
 data class StreamProfile(
@@ -89,9 +86,10 @@ data class SceneLayer(
     val browserHeight: Int = 1080,
 )
 
-/** What goes on air: a full-frame background ([cameraId] null = phone camera) and layers on top, in drawing order. */
+/** A scene's sound source: the phone microphone. */
 const val AUDIO_PHONE_MIC = "phone"
 
+/** What goes on air: a full-frame background ([cameraId] null = phone camera) and layers on top, in drawing order. */
 data class Scene(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -170,223 +168,5 @@ data class AppSettings(
         }
         if (list.isEmpty()) list = listOf(Scene(name = "Phone"))
         return if (list == scenes) this else copy(scenes = list)
-    }
-}
-
-object SettingsStore {
-    private const val PREFS = "settings"
-    private const val KEY = "settings_json"
-
-    fun load(context: Context): AppSettings {
-        val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, null)
-            ?: return AppSettings()
-        return fromJson(json) ?: AppSettings()
-    }
-
-    fun save(context: Context, settings: AppSettings) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, toJson(settings)).apply()
-    }
-
-    /** Settings from their JSON form, or null when it cannot be read. */
-    fun fromJson(json: String): AppSettings? {
-        return try {
-            val o = JSONObject(json)
-            val profilesJson = o.optJSONArray("profiles") ?: JSONArray()
-            val profiles = (0 until profilesJson.length()).map {
-                val p = profilesJson.getJSONObject(it)
-                StreamProfile(p.getString("id"), p.getString("name"), p.getString("url"))
-            }
-            val defaults = AppSettings()
-            val camerasJson = o.optJSONArray("cameras")
-            val cameras = if (camerasJson != null) {
-                (0 until camerasJson.length()).map {
-                    val j = camerasJson.getJSONObject(it)
-                    ExternalCamera(
-                        id = j.getString("id"),
-                        name = j.optString("name", "Camera ${it + 1}"),
-                        streamKey = j.optString("streamKey").ifEmpty { randomKey() },
-                        djiAddress = j.optString("djiAddress").ifEmpty { null },
-                        djiModel = runCatching { DjiModel.valueOf(j.getString("djiModel")) }.getOrDefault(DjiModel.UNKNOWN),
-                        customUrl = j.optString("customUrl"),
-                    )
-                }
-            } else {
-                // Settings from before several cameras: one camera with the old stream key and DJI camera.
-                listOf(
-                    ExternalCamera(
-                        name = o.optString("djiName").ifEmpty { "Camera 1" },
-                        streamKey = o.optString("rtmpStreamKey").ifEmpty { randomKey() },
-                        djiAddress = o.optString("djiAddress").ifEmpty { null },
-                        djiModel = runCatching { DjiModel.valueOf(o.getString("djiModel")) }.getOrDefault(DjiModel.UNKNOWN),
-                        customUrl = o.optString("djiCustomUrl"),
-                    ),
-                )
-            }
-            val scenesJson = o.optJSONArray("scenes")
-            val scenes = if (scenesJson != null) {
-                (0 until scenesJson.length()).map { i ->
-                    val j = scenesJson.getJSONObject(i)
-                    val layersJson = j.optJSONArray("layers") ?: JSONArray()
-                    Scene(
-                        id = j.getString("id"),
-                        name = j.optString("name", "Scene ${i + 1}"),
-                        cameraId = j.optString("cameraId").ifEmpty { null },
-                        audio = j.optString("audio").ifEmpty { null },
-                        layers = (0 until layersJson.length()).map { k ->
-                            val l = layersJson.getJSONObject(k)
-                            SceneLayer(
-                                id = l.getString("id"),
-                                kind = runCatching { LayerKind.valueOf(l.getString("kind")) }.getOrDefault(LayerKind.TEXT),
-                                cameraId = l.optString("cameraId").ifEmpty { null },
-                                imagePath = l.optString("imagePath").ifEmpty { null },
-                                text = l.optString("text"),
-                                textColor = l.optInt("textColor", 0xFFFFFFFF.toInt()),
-                                visible = l.optBoolean("visible", true),
-                                mirror = l.optBoolean("mirror", false),
-                                locked = l.optBoolean("locked", false),
-                                x = l.optDouble("x", 65.0).toFloat(),
-                                y = l.optDouble("y", 5.0).toFloat(),
-                                size = l.optDouble("size", 30.0).toFloat(),
-                                cropEnabled = l.optBoolean("cropEnabled", false),
-                                cropLeft = l.optDouble("cropLeft", 0.0).toFloat(),
-                                cropTop = l.optDouble("cropTop", 0.0).toFloat(),
-                                cropRight = l.optDouble("cropRight", 0.0).toFloat(),
-                                cropBottom = l.optDouble("cropBottom", 0.0).toFloat(),
-                                roundedEnabled = l.optBoolean("roundedEnabled", false),
-                                cornerRadius = l.optDouble("cornerRadius", 15.0).toFloat(),
-                                clockSeconds = l.optBoolean("clockSeconds", true),
-                                url = l.optString("url", ""),
-                                browserWidth = l.optInt("browserWidth", 1920),
-                                browserHeight = l.optInt("browserHeight", 1080),
-                                statItems = l.optString("statItems", "BITRATE,LIVE_TIME").split(',')
-                                    .mapNotNull { n -> runCatching { StatItem.valueOf(n) }.getOrNull() }.toSet(),
-                            )
-                        },
-                    )
-                }
-            } else {
-                // Before scenes: one scene for the phone and one per camera, on air as the input was.
-                val phone = Scene(name = "Phone")
-                listOf(phone) + cameras.map { Scene(name = it.name, cameraId = it.id) }
-            }
-            val wasInput = runCatching { VideoInput.valueOf(o.getString("videoInput")) }.getOrDefault(defaults.videoInput)
-            val wasCamera = o.optString("activeCameraId").ifEmpty { null } ?: cameras.firstOrNull()?.id
-            val activeScene = o.optString("activeSceneId").ifEmpty { null }
-                ?: (if (wasInput == VideoInput.RTMP) scenes.firstOrNull { it.cameraId == wasCamera } else null)?.id
-                ?: scenes.firstOrNull()?.id
-            AppSettings(
-                scenes = scenes,
-                activeSceneId = activeScene,
-                profiles = profiles,
-                selectedId = o.optString("selectedId").ifEmpty { null },
-                resolution = runCatching { Resolution.valueOf(o.getString("resolution")) }.getOrDefault(defaults.resolution),
-                fps = o.optInt("fps", defaults.fps),
-                bitrateKbps = o.optInt("bitrateKbps", defaults.bitrateKbps),
-                codec = runCatching { Codec.valueOf(o.getString("codec")) }.getOrDefault(defaults.codec),
-                adaptiveBitrate = o.optBoolean("adaptiveBitrate", defaults.adaptiveBitrate),
-                audioBitrateKbps = o.optInt("audioBitrateKbps", defaults.audioBitrateKbps),
-                backLensId = o.optString("backLensId").ifEmpty { null },
-                videoInput = runCatching { VideoInput.valueOf(o.getString("videoInput")) }.getOrDefault(defaults.videoInput),
-                rtmpServerEnabled = o.optBoolean("rtmpServerEnabled", defaults.rtmpServerEnabled),
-                rtmpServerPort = o.optInt("rtmpServerPort", defaults.rtmpServerPort),
-                cameras = cameras,
-                activeCameraId = o.optString("activeCameraId").ifEmpty { null },
-                ingestLatencyMs = o.optInt("ingestLatencyMs", defaults.ingestLatencyMs),
-                ingestAudio = o.optBoolean("ingestAudio", defaults.ingestAudio),
-                twitchChannel = o.optString("twitchChannel", ""),
-                twitchClientId = o.optString("twitchClientId", ""),
-                twitchViewerCount = o.optBoolean("twitchViewerCount", defaults.twitchViewerCount),
-
-                djiWifiSsid = o.optString("djiWifiSsid", defaults.djiWifiSsid),
-                djiWifiPassword = o.optString("djiWifiPassword", defaults.djiWifiPassword),
-                djiInterface = o.optString("djiInterface", defaults.djiInterface),
-
-                djiHeight = o.optInt("djiHeight", defaults.djiHeight),
-                djiFps = 30, // DJI live streams are capped at 30 fps
-                djiBitrateKbps = o.optInt("djiBitrateKbps", defaults.djiBitrateKbps),
-                djiStabilization = runCatching { DjiStabilization.valueOf(o.getString("djiStabilization")) }.getOrDefault(defaults.djiStabilization),
-                blackoutMode = runCatching { BlackoutMode.valueOf(o.getString("blackoutMode")) }.getOrDefault(defaults.blackoutMode),
-                blackoutMediaPath = o.optString("blackoutMediaPath").ifEmpty { null },
-                blackoutMediaKind = runCatching { BlackoutMediaKind.valueOf(o.getString("blackoutMediaKind")) }
-                    .getOrDefault(defaults.blackoutMediaKind),
-                blackoutFill = o.optBoolean("blackoutFill", defaults.blackoutFill),
-                blackoutSceneId = o.optString("blackoutSceneId").ifEmpty { null },
-            ).withScenesSynced()
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    fun toJson(settings: AppSettings): String {
-        val profiles = JSONArray()
-        settings.profiles.forEach {
-            profiles.put(JSONObject().put("id", it.id).put("name", it.name).put("url", it.url))
-        }
-        val cameras = JSONArray()
-        settings.cameras.forEach {
-            cameras.put(
-                JSONObject().put("id", it.id).put("name", it.name).put("streamKey", it.streamKey)
-                    .put("djiAddress", it.djiAddress ?: "").put("djiModel", it.djiModel.name).put("customUrl", it.customUrl),
-            )
-        }
-        val o = JSONObject()
-            .put("profiles", profiles)
-            .put("selectedId", settings.selectedId ?: "")
-            .put("resolution", settings.resolution.name)
-            .put("fps", settings.fps)
-            .put("bitrateKbps", settings.bitrateKbps)
-            .put("codec", settings.codec.name)
-            .put("adaptiveBitrate", settings.adaptiveBitrate)
-            .put("audioBitrateKbps", settings.audioBitrateKbps)
-            .put("backLensId", settings.backLensId ?: "")
-            .put("videoInput", settings.videoInput.name)
-            .put("rtmpServerEnabled", settings.rtmpServerEnabled)
-            .put("rtmpServerPort", settings.rtmpServerPort)
-            .put("blackoutMode", settings.blackoutMode.name)
-            .put("blackoutMediaPath", settings.blackoutMediaPath ?: "")
-            .put("blackoutMediaKind", settings.blackoutMediaKind.name)
-            .put("blackoutFill", settings.blackoutFill)
-            .put("blackoutSceneId", settings.blackoutSceneId ?: "")
-            .put("cameras", cameras)
-            .put("activeCameraId", settings.activeCameraId ?: "")
-            .put("activeSceneId", settings.activeSceneId ?: "")
-            .put("scenes", JSONArray().apply {
-                settings.scenes.forEach { scene ->
-                    put(
-                        JSONObject().put("id", scene.id).put("name", scene.name).put("cameraId", scene.cameraId ?: "").put("audio", scene.audio ?: "")
-                            .put("layers", JSONArray().apply {
-                                scene.layers.forEach { l ->
-                                    put(
-                                        JSONObject().put("id", l.id).put("kind", l.kind.name).put("cameraId", l.cameraId ?: "")
-                                            .put("imagePath", l.imagePath ?: "").put("text", l.text).put("textColor", l.textColor)
-                                            .put("visible", l.visible).put("mirror", l.mirror).put("locked", l.locked).put("x", l.x.toDouble()).put("y", l.y.toDouble())
-                                            .put("size", l.size.toDouble())
-                                            .put("cropEnabled", l.cropEnabled).put("cropLeft", l.cropLeft.toDouble())
-                                            .put("cropTop", l.cropTop.toDouble()).put("cropRight", l.cropRight.toDouble())
-                                            .put("cropBottom", l.cropBottom.toDouble()).put("roundedEnabled", l.roundedEnabled)
-                                            .put("cornerRadius", l.cornerRadius.toDouble()).put("clockSeconds", l.clockSeconds)
-                                            .put("statItems", l.statItems.joinToString(",") { it.name })
-                                            .put("url", l.url).put("browserWidth", l.browserWidth).put("browserHeight", l.browserHeight),
-                                    )
-                                }
-                            }),
-                    )
-                }
-            })
-            .put("ingestLatencyMs", settings.ingestLatencyMs)
-            .put("ingestAudio", settings.ingestAudio)
-            .put("twitchChannel", settings.twitchChannel)
-            .put("twitchClientId", settings.twitchClientId)
-            .put("twitchViewerCount", settings.twitchViewerCount)
-
-            .put("djiWifiSsid", settings.djiWifiSsid)
-            .put("djiWifiPassword", settings.djiWifiPassword)
-            .put("djiInterface", settings.djiInterface)
-
-            .put("djiHeight", settings.djiHeight)
-            .put("djiFps", settings.djiFps)
-            .put("djiBitrateKbps", settings.djiBitrateKbps)
-            .put("djiStabilization", settings.djiStabilization.name)
-        return o.toString()
     }
 }
