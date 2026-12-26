@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.irlstream.app.abr.AdaptiveBitrate
+import com.irlstream.app.audio.PhoneMic
 import com.irlstream.app.video.PhoneCameras
 import com.irlstream.app.video.Orientation
 import com.irlstream.app.video.VideoRouter
@@ -38,7 +39,6 @@ import com.irlstream.app.state.wanted
 import com.pedro.common.ConnectChecker
 import com.pedro.common.VideoCodec
 import com.pedro.encoder.input.sources.audio.BufferAudioSource
-import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.generic.GenericStream
 import android.graphics.BitmapFactory
@@ -67,24 +67,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     private var previewView: SurfaceView? = null
     /** Lines the phone camera and mic up with the external cameras. */
     val sync by lazy { com.irlstream.app.sync.CameraSync(context) { cameraSlots } }
-    /** Level of the phone microphone (silent while muted, like on air), for the meters on the main screen. */
-    val micLevels = com.irlstream.app.audio.LevelMeter()
-    private val micSource by lazy {
-        MicrophoneSource().apply {
-            setAudioEffect(object : com.pedro.encoder.input.audio.CustomAudioEffect() {
-                override fun process(pcmBuffer: ByteArray): ByteArray {
-                    micLevels.feedInterleaved(pcmBuffer, 0, if (isMuted()) 0 else pcmBuffer.size, if (isStereo) 2 else 1)
-                    sync.micTrack.feedInterleaved(pcmBuffer, pcmBuffer.size, if (isStereo) 2 else 1, INGEST_SAMPLE_RATE)
-                    // Delayed to line up with the external cameras (see CameraSync); the meter and the measuring use it undelayed.
-                    return sync.micDelay.process(pcmBuffer, if (isStereo) 2 else 1)
-                }
-            })
-        }
-    }
-    /** Takes the phone mic's sound while it is not the stream's audio, so its meter moves anyway. */
-    private val discardPcm = object : com.pedro.encoder.input.audio.GetMicrophoneData {
-        override fun inputPCMData(frame: com.pedro.encoder.Frame) {}
-    }
+    val mic = PhoneMic(sync)
 
     var settings by mutableStateOf(SettingsStore.load(context))
         private set
@@ -294,26 +277,8 @@ class StreamController(private val context: Context) : ConnectChecker {
     /** Id of the camera whose sound is on air, or null for the phone microphone. */
     val audioOnAirId: String? get() = audioSlot()?.id
 
-    /**
-     * Keeps the phone mic running while the preview is on, so its meter moves before going live and while a
-     * camera's sound is on air. When the mic is the stream's audio, RootEncoder owns it: starting the stream
-     * only swaps the mic's receiver (MicrophoneSource.start on a running mic), so nothing restarts.
-     */
     private fun syncMicMeter() {
-        val s = stream ?: return
-        if (s.isStreaming && s.audioSource === micSource) return
-        try {
-            if (s.isOnPreview) {
-                if (!micSource.isRunning()) {
-                    if (!micSource.created) micSource.init(INGEST_SAMPLE_RATE, true, false, false)
-                    micSource.start(discardPcm)
-                }
-            } else if (micSource.isRunning()) {
-                micSource.stop()
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Mic meter unavailable", e)
-        }
+        stream?.let { mic.syncMeter(it) }
     }
 
     /** Where a camera's decoder should render: the background, a picture-in-picture layer, or nowhere. */
@@ -677,7 +642,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     fun attachView(view: SurfaceView) {
         previewView = view
         if (stream == null) {
-            stream = GenericStream(context, this, phone.source, micSource).apply {
+            stream = GenericStream(context, this, phone.source, mic.source).apply {
                 getGlInterface().autoHandleOrientation = true
                 // Keep drawing when the background has no new frames, so layers (other cameras) stay live.
                 getGlInterface().setForceRender(true, 30)
@@ -775,7 +740,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     private val keepAliveTick = object : Runnable {
         override fun run() {
             updateBackgroundService()
-            sync.tick(micSource.isRunning())
+            sync.tick(mic.running)
             twitch.tickViewers()
             keepAlive.postDelayed(this, 1000)
         }
@@ -870,11 +835,9 @@ class StreamController(private val context: Context) : ConnectChecker {
                 phone.lockLens()
                 s.changeVideoSource(phone.source)
             }
-            val audio = if (audioSlot() != null) ingestAudioSource else micSource
+            val audio = if (audioSlot() != null) ingestAudioSource else mic.source
             if (s.audioSource !== audio) {
-                // changeAudioSource re-creates the new source's recorder (init), which breaks a mic that is
-                // running for its meter; and offline, a running mic would make RootEncoder start the new source.
-                if (micSource.isRunning() && (audio === micSource || !s.isStreaming)) micSource.stop()
+                if (audio === mic.source || !s.isStreaming) mic.stopMeter() // see PhoneMic
                 s.changeAudioSource(audio)
                 Log.i(TAG, "Audio: ${audioSlot()?.camera?.name ?: "phone mic"}")
             }
@@ -888,8 +851,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     private fun prepare(): Boolean {
         val s = stream ?: return false
         val st = settings
-        // prepareAudio re-creates the audio source; the mic must not be running just for its meter then.
-        if (!s.isStreaming && micSource.isRunning()) micSource.stop()
+        if (!s.isStreaming) mic.stopMeter() // prepareAudio re-creates the audio source
         return try {
             s.setVideoCodec(if (st.codec == Codec.H265) VideoCodec.H265 else VideoCodec.H264)
             val rotation = orientation.landscape()
@@ -1063,7 +1025,7 @@ class StreamController(private val context: Context) : ConnectChecker {
 
     fun toggleMute() {
         muted = !muted
-        if (muted) micSource.mute() else micSource.unMute()
+        mic.setMuted(muted)
         cameraSlots.forEach { it.pipeline.muted = muted }
         applyBlackout()
     }

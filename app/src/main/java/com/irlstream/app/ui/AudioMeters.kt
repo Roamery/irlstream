@@ -58,7 +58,7 @@ fun AudioMeters(controller: StreamController, modifier: Modifier = Modifier) {
     var compact by rememberSaveable { mutableStateOf(false) }
     val onAirId = controller.audioOnAirId
     val all = buildList {
-        add(MeterSource("mic", "MIC", controller.micLevels, onAirId == null))
+        add(MeterSource("mic", "MIC", controller.mic.levels, onAirId == null))
         for (slot in controller.cameraSlots) {
             if (!slot.connected && slot.id != onAirId) continue
             add(MeterSource(slot.id, shortLabel(slot.camera.name), slot.pipeline.levels, slot.id == onAirId))
