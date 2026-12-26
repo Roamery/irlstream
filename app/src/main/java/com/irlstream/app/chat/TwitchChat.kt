@@ -35,14 +35,23 @@ class TwitchChat {
     var canSend by mutableStateOf(false)
         private set
 
-    @Volatile private var socket: Socket? = null
-    @Volatile private var writer: OutputStreamWriter? = null
-    @Volatile private var running = false
-    /** Bumped on every (re)connect: an older connection thread sees the change and stops, its messages dropped. */
-    @Volatile private var generation = 0
-    private var thread: Thread? = null
+    /** One connection to one channel as one user. Replaced, never changed, so an old one's news is dropped. */
+    private class Session(val channel: String, val token: String?, val login: String?) {
+        @Volatile var socket: Socket? = null
+        /** Set once the channel is joined; sending needs it. */
+        @Volatile var writer: OutputStreamWriter? = null
+
+        val signedIn: Boolean get() = token != null && login != null
+
+        fun send(line: String) {
+            val w = writer ?: return
+            synchronized(w) { w.write("$line\r\n"); w.flush() }
+        }
+    }
+
+    @Volatile private var current: Session? = null
+    /** The channel whose messages are on screen. */
     private var channel = ""
-    private var login: String? = null
     private var nextId = 0L
     private val emotes = ThirdPartyEmotes()
     private fun textOnly(s: String) = listOf<ChatPart>(ChatPart.Text(s))
@@ -50,7 +59,7 @@ class TwitchChat {
     /** Connects to [channel] (without #); [token]/[login] for sending, else read-only. Restarts if anything changed. */
     fun connect(channel: String, token: String?, login: String?) {
         val ch = channel.trim().removePrefix("#").lowercase()
-        if (running && ch == this.channel && login == this.login) return
+        current?.let { if (it.channel == ch && it.login == login) return }
         disconnect()
         if (ch != this.channel) {
             messages.clear() // a different chat: no old messages
@@ -61,137 +70,123 @@ class TwitchChat {
             return
         }
         this.channel = ch
-        this.login = login
-        running = true
-        val gen = generation
-        thread = Thread({ loop(ch, token, login, gen) }, "twitch-chat").apply { isDaemon = true; start() }
+        val session = Session(ch, token, login)
+        current = session
+        Thread({ run(session) }, "twitch-chat").apply { isDaemon = true }.start()
     }
 
     fun disconnect() {
-        running = false
-        generation++
-        runCatching { socket?.close() }
-        socket = null
-        writer = null
-        thread = null
+        val old = current
+        current = null
+        runCatching { old?.socket?.close() }
         canSend = false
     }
 
     /** Sends [text] to the channel; shows it at once (Twitch doesn't echo your own messages). */
     fun send(text: String): Boolean {
         val msg = text.replace('\n', ' ').trim()
-        if (msg.isEmpty() || !canSend) return false
-        val w = writer ?: return false
+        val session = current ?: return false
+        if (msg.isEmpty() || !canSend || session.writer == null) return false
         Thread {
-            runCatching { synchronized(w) { w.write("PRIVMSG #$channel :$msg\r\n"); w.flush() } }
+            runCatching { session.send("PRIVMSG #${session.channel} :$msg") }
                 .onFailure { Log.w(TAG, "Send failed: ${it.message}") }
         }.start()
-        add(ChatMessage(nextId++, login ?: "you", null, ThirdPartyEmotes.parse(msg, null, emotes)))
+        add(session, ChatMessage(nextId++, session.login ?: "you", null, ThirdPartyEmotes.parse(msg, null, emotes)))
         return true
     }
 
-    private fun loop(ch: String, token: String?, user: String?, gen: Int) {
+    private fun run(session: Session) {
         var backoffMs = 1000L
-        fun live() = running && gen == generation
-        var s0: Socket? = null
+        fun live() = current === session
         while (live()) {
+            var socket: Socket? = null
             try {
                 val s = SSLSocketFactory.getDefault().createSocket() as Socket
+                socket = s
                 s.connect(InetSocketAddress("irc.chat.twitch.tv", 6697), 10_000)
                 s.soTimeout = 6 * 60_000 // Twitch pings every ~5 minutes
-                socket = s
-                s0 = s
+                session.socket = s
                 val w = OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8)
                 val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
                 fun cmd(line: String) = synchronized(w) { w.write("$line\r\n"); w.flush() }
                 cmd("CAP REQ :twitch.tv/tags twitch.tv/commands")
-                val signedIn = token != null && user != null
-                if (signedIn) {
-                    cmd("PASS oauth:$token")
-                    cmd("NICK $user")
+                if (session.signedIn) {
+                    cmd("PASS oauth:${session.token}")
+                    cmd("NICK ${session.login}")
                 } else {
                     cmd("NICK justinfan${(10000..99999).random()}")
                 }
-                cmd("JOIN #$ch")
-                writer = w
+                cmd("JOIN #${session.channel}")
+                session.writer = w
                 while (live()) {
                     val line = r.readLine() ?: break
-                    handle(line, signedIn, gen, ::cmd)
+                    handle(session, line, ::cmd)
                     // Joined: after the next drop, try again quickly.
                     if (line.contains(":tmi.twitch.tv ROOMSTATE ")) backoffMs = 1000L
                 }
             } catch (e: Exception) {
                 if (live()) Log.w(TAG, "Chat connection lost: ${e.message}")
             }
-            runCatching { s0?.close() }
+            runCatching { socket?.close() }
+            session.writer = null
             if (!live()) break
-            writer = null
-            main.post { canSend = false }
-            main.post { status = "Chat reconnecting…" }
+            post(session) {
+                canSend = false
+                status = "Chat reconnecting…"
+            }
             Thread.sleep(backoffMs)
             backoffMs = (backoffMs * 2).coerceAtMost(30_000)
         }
     }
 
-    private fun handle(line: String, signedIn: Boolean, gen: Int, cmd: (String) -> Unit) {
-        if (gen != generation) return
+    private fun handle(session: Session, line: String, cmd: (String) -> Unit) {
+        if (current !== session) return
         if (line.startsWith("PING")) {
             cmd("PONG" + line.removePrefix("PING"))
             return
         }
-        // [@tags] :prefix COMMAND params :trailing
-        var rest = line
-        var tags = emptyMap<String, String>()
-        if (rest.startsWith("@")) {
-            val sp = rest.indexOf(' ')
-            tags = rest.substring(1, sp).split(';').associate { t ->
-                val eq = t.indexOf('=')
-                if (eq < 0) t to "" else t.substring(0, eq) to t.substring(eq + 1)
-            }
-            rest = rest.substring(sp + 1)
-        }
-        val prefix = if (rest.startsWith(":")) rest.substring(1, rest.indexOf(' ')).also { rest = rest.substring(rest.indexOf(' ') + 1) } else ""
-        val trailingAt = rest.indexOf(" :")
-        val trailing = if (trailingAt >= 0) rest.substring(trailingAt + 2) else ""
-        val command = rest.substringBefore(' ')
-        when (command) {
+        val irc = IrcLine.parse(line) ?: return
+        val tags = irc.tags
+        when (irc.command) {
             "PRIVMSG" -> {
-                val name = tags["display-name"]?.ifEmpty { null } ?: prefix.substringBefore('!')
+                val name = tags["display-name"]?.ifEmpty { null } ?: irc.prefix.substringBefore('!')
                 val color = tags["color"]?.takeIf { it.startsWith("#") && it.length == 7 }
                     ?.let { (0xFF000000 or it.substring(1).toLong(16)).toInt() }
-                var text = trailing
+                var text = irc.trailing
                 if (text.startsWith("\u0001ACTION ") && text.endsWith("\u0001")) text = text.removePrefix("\u0001ACTION ").removeSuffix("\u0001")
-                add(ChatMessage(nextId++, name, color, ThirdPartyEmotes.parse(text, tags["emotes"], emotes)))
+                add(session, ChatMessage(nextId++, name, color, ThirdPartyEmotes.parse(text, tags["emotes"], emotes)))
             }
             "ROOMSTATE", "366" -> {
-                main.post {
+                post(session) {
                     status = ""
-                    canSend = signedIn
+                    canSend = session.signedIn
                 }
                 tags["room-id"]?.takeIf { it.isNotEmpty() }?.let { room -> Thread { emotes.load(room) }.start() }
             }
-            "USERNOTICE" -> tags["system-msg"]?.let { add(ChatMessage(nextId++, "", null, textOnly(unescape(it)), system = true)) }
+            "USERNOTICE" -> tags["system-msg"]?.let {
+                add(session, ChatMessage(nextId++, "", null, textOnly(IrcLine.unescape(it)), system = true))
+            }
             "NOTICE" -> {
-                add(ChatMessage(nextId++, "", null, textOnly(trailing), system = true))
-                if (trailing.contains("authentication failed", true) || trailing.contains("Improperly formatted auth", true)) {
-                    main.post { status = "Twitch sign-in expired. Sign in again in Settings › Chat" }
+                add(session, ChatMessage(nextId++, "", null, textOnly(irc.trailing), system = true))
+                if (irc.trailing.contains("authentication failed", true) || irc.trailing.contains("Improperly formatted auth", true)) {
+                    post(session) { status = "Twitch sign-in expired. Sign in again in Settings › Chat" }
                 }
             }
-            "RECONNECT" -> runCatching { socket?.close() }
+            "RECONNECT" -> runCatching { session.socket?.close() }
         }
     }
 
-    private fun add(m: ChatMessage) {
-        val gen = generation
-        main.post { if (gen == generation) addNow(m) }
+    /** On the main thread, unless the session has been replaced meanwhile. */
+    private fun post(session: Session, block: () -> Unit) {
+        main.post { if (current === session) block() }
     }
+
+    private fun add(session: Session, m: ChatMessage) = post(session) { addNow(m) }
 
     private fun addNow(m: ChatMessage) {
         messages.add(m)
         if (messages.size > MAX) messages.removeRange(0, messages.size - MAX)
     }
-
-    private fun unescape(s: String) = s.replace("\\s", " ").replace("\\:", ";").replace("\\\\", "\\")
 
     companion object {
         private const val TAG = "chat"
