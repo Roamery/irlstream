@@ -47,7 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.irlstream.app.CameraSlot
-import com.irlstream.app.LiveState
+import com.irlstream.app.state.LiveState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import com.irlstream.app.StreamController

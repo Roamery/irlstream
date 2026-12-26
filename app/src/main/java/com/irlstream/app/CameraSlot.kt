@@ -11,6 +11,7 @@ import com.irlstream.app.dji.DjiDevice
 import com.irlstream.app.dji.DjiStartConfig
 import com.irlstream.app.dji.DjiState
 import com.irlstream.app.ingest.IngestPipeline
+import com.irlstream.app.state.DjiReconnect
 
 private const val TAG = "stream"
 
@@ -50,18 +51,12 @@ class CameraSlot(
         private set
     var djiBattery by mutableStateOf<Int?>(null)
         private set
-    /** True from tapping Start until tapping Stop (or the camera is judged to be switched off). */
-    var djiWanted by mutableStateOf(false)
-        private set
+    private var reconnect by mutableStateOf<DjiReconnect>(DjiReconnect.Stopped)
+    /** True from tapping Start until tapping Stop (or the camera is judged to be switched off or gone). */
+    val djiWanted: Boolean get() = reconnect.wanted
     /** Non-empty while the app is bringing the camera back after it was lost. */
-    var reconnectText by mutableStateOf("")
-        private set
+    val reconnectText: String get() = reconnect.text
     private var lastBattery: Int? = null
-    private var attempts = 0
-    private var attemptStartedAt = 0L
-    private var nextAttemptAt = 0L
-    private var lastVideoAt = 0L
-    private var everStreamed = false
     private var device: DjiDevice? = null
 
     private fun dji(): DjiDevice = device ?: DjiDevice(
@@ -71,77 +66,55 @@ class CameraSlot(
             djiBattery = battery
             if (battery != null) lastBattery = battery
         },
-        onLinkLost = { status -> onLinkLost(status) },
-        onPoweredOff = { onPoweredOff() },
+        onLinkLost = { status ->
+            Log.i(TAG, "$name: DJI link lost, status $status, battery $lastBattery %")
+            run(reconnect.linkLost(status, lastBattery))
+        },
+        onPoweredOff = {
+            Log.i(TAG, "$name: DJI camera switched off, battery $lastBattery %")
+            run(reconnect.poweredOff(lastBattery))
+        },
     ).also { device = it }
 
     private val name: String get() = camera.name
 
     fun startDji() {
         if (!camera.isDji) return
-        djiWanted = true
-        attempts = 0
-        everStreamed = false
-        reconnectText = ""
-        lastVideoAt = System.currentTimeMillis()
-        attempt()
         main.removeCallbacks(watchdog)
+        run(reconnect.userStart(System.currentTimeMillis()))
         main.postDelayed(watchdog, 1000)
     }
 
-    fun stopDji() {
-        djiWanted = false
-        reconnectText = ""
-        main.removeCallbacks(watchdog)
-        device?.stop()
-    }
+    fun stopDji() = run(reconnect.userStop())
 
     fun release() {
-        djiWanted = false
+        reconnect = DjiReconnect.Stopped
         main.removeCallbacksAndMessages(null)
         device?.let { if (djiState.busy) it.stop() else it.disconnect() }
         pipeline.release()
     }
 
-    /** Bluetooth dropped cleanly (GATT status 19) with battery left: the camera was switched off. */
-    private fun onLinkLost(status: Int) {
-        val battery = lastBattery
-        Log.i(TAG, "$name: DJI link lost, status $status, battery $battery %")
-        if (!djiWanted) return
-        if (status == 19 && (battery == null || battery > 10)) switchedOff()
-    }
-
-    /** The camera ended its stream and went silent (power button). Keep going if the battery was nearly empty. */
-    private fun onPoweredOff() {
-        val battery = lastBattery
-        Log.i(TAG, "$name: DJI camera switched off, battery $battery %")
-        if (!djiWanted) return
-        if (battery != null && battery <= 10) return // could be a low-battery shutdown: keep reconnecting
-        device?.disconnect()
-        switchedOff()
-    }
-
-    private fun switchedOff() {
-        djiWanted = false
-        reconnectText = ""
-        main.removeCallbacks(watchdog)
-        onMessage("$name was switched off")
+    /** Takes over a new state from [DjiReconnect] and does what it asks for. */
+    private fun run(step: DjiReconnect.Step) {
+        reconnect = step.state
+        if (!step.state.wanted) main.removeCallbacks(watchdog)
+        for (action in step.actions) when (action) {
+            DjiReconnect.Action.Attempt -> attempt()
+            DjiReconnect.Action.StopDevice -> device?.stop()
+            DjiReconnect.Action.DisconnectDevice -> device?.disconnect()
+            is DjiReconnect.Action.Message -> onMessage(action.text(name))
+        }
     }
 
     private fun attempt() {
         val s = settings()
         val address = camera.djiAddress ?: return
         val url = rtmpUrl(camera)
-        val now = System.currentTimeMillis()
-        attempts++
-        attemptStartedAt = now
-        // Back off 3 s, 5 s, 10 s, then every 20 s while the camera stays away.
-        nextAttemptAt = now + when (attempts) { 1 -> 3_000L; 2 -> 5_000L; 3 -> 10_000L; else -> 20_000L }
         if (url == null) {
-            reconnectText = "Waiting for Wi-Fi or hotspot…"
+            reconnect = reconnect.noNetwork()
             return
         }
-        Log.i(TAG, "$name: DJI start attempt $attempts")
+        Log.i(TAG, "$name: DJI start attempt")
         dji().start(
             DjiStartConfig(
                 address = address,
@@ -157,52 +130,13 @@ class CameraSlot(
         )
     }
 
-    /**
-     * Keeps the DJI camera streaming until the user taps Stop or switches the camera off. Video arriving at the
-     * phone's RTMP server is the health signal. Without video for 10 s, or when Bluetooth setup fails, the whole
-     * Bluetooth start sequence runs again, with back-off. Gives up after 3 minutes without the camera, or
-     * 15 minutes when its battery was at 10 % or less (time for a battery swap).
-     */
     private val watchdog = object : Runnable {
         override fun run() {
-            if (!djiWanted) return
+            if (!reconnect.wanted) return
             main.postDelayed(this, 1000)
-            val now = System.currentTimeMillis()
             val state = djiState
-            val toPhone = camera.customUrl.isBlank()
-            val videoOk = if (toPhone) connected else state == DjiState.STREAMING
-            if (videoOk) {
-                lastVideoAt = now
-                everStreamed = true
-                attempts = 0
-                reconnectText = ""
-                return
-            }
-            val lostFor = now - lastVideoAt
-            val battery = lastBattery
-            val giveUpAfter = if (battery != null && battery <= 10) 15 * 60_000L else 3 * 60_000L
-            if (lostFor > giveUpAfter) {
-                Log.i(TAG, "$name: DJI camera gone for ${lostFor / 1000} s, giving up")
-                djiWanted = false
-                reconnectText = ""
-                device?.stop()
-                onMessage("$name stopped responding (turned off?). Tap it to try again.")
-                return
-            }
-            val dev = device
-            val handshaking = state.busy && state != DjiState.STREAMING && state != DjiState.STOPPING_STREAM
-            val stalled = when {
-                handshaking -> now - attemptStartedAt > 70_000 // DjiDevice gives up after 60 s itself
-                // Camera ended its stream itself: give it time to go silent (switched off) before reconnecting.
-                state == DjiState.STREAMING && dev?.cameraEndedLive == true -> lostFor > 30_000
-                state == DjiState.STREAMING -> lostFor > 10_000 // camera says streaming, but no video arrives
-                else -> true // idle, timed out, Wi-Fi failed, Bluetooth unavailable
-            }
-            if (everStreamed) reconnectText = "Reconnecting… (${lostFor / 1000} s)"
-            if (stalled && now >= nextAttemptAt) {
-                Log.i(TAG, "$name: DJI watchdog: state=$state, no video for ${lostFor / 1000} s -> restart")
-                attempt()
-            }
+            val videoOk = if (camera.customUrl.isBlank()) connected else state == DjiState.STREAMING
+            run(reconnect.tick(System.currentTimeMillis(), videoOk, state, device?.cameraEndedLive == true, lastBattery))
         }
     }
 }

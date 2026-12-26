@@ -89,7 +89,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.irlstream.app.AUDIO_PHONE_MIC
 import com.irlstream.app.LayerKind
-import com.irlstream.app.LiveState
+import com.irlstream.app.state.LiveState
 import com.irlstream.app.Scene
 import com.irlstream.app.SceneLayer
 import com.irlstream.app.StatItem
