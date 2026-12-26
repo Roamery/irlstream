@@ -15,6 +15,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.irlstream.app.abr.AdaptiveBitrate
+import com.irlstream.app.video.VideoRouter
+import com.irlstream.app.scene.StatusCover
 import com.irlstream.app.chat.TwitchSession
 import android.view.Surface
 import com.irlstream.app.ingest.INGEST_SAMPLE_RATE
@@ -138,10 +140,14 @@ class StreamController(private val context: Context) : ConnectChecker {
     private var serverPort: Int? = null
     /** The stream's ingest input Surface while the ingest video source runs. */
     private var ingestSurface: Surface? = null
-    /** Which Surface each camera's decoder currently renders into (null = off screen). */
-    private val slotOutputs = HashMap<String, Surface?>()
-    private var inflightDetaches = 0
-    private val afterRoute = mutableListOf<() -> Unit>()
+    private val router = VideoRouter<Surface>(
+        cameras = { cameraSlots.map { it.id } },
+        target = { id -> cameraSlots.firstOrNull { it.id == id }?.let(::targetSurface) },
+        move = { id, surface, done ->
+            cameraSlots.firstOrNull { it.id == id }?.pipeline?.setOutput(surface, done?.let { { main.post(it) } })
+                ?: done?.invoke()
+        },
+    )
 
     // --- scenes: layers are RootEncoder object filters drawn over the background in the GL pipeline ---
     private val overlayFilters = LinkedHashMap<String, BaseFilterRender>()
@@ -172,9 +178,7 @@ class StreamController(private val context: Context) : ConnectChecker {
                 val latch = java.util.concurrent.CountDownLatch(slots.size)
                 slots.forEach { it.pipeline.leave(surface) { latch.countDown() } }
                 if (!latch.await(1, java.util.concurrent.TimeUnit.SECONDS)) Log.w(TAG, "Decoders slow to leave the stream surface")
-                main.post {
-                    for (key in slotOutputs.keys.toList()) if (slotOutputs[key] === surface) slotOutputs[key] = null
-                }
+                main.post { router.released(surface) }
             },
         )
     }
@@ -281,7 +285,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         }
         val kept = slots.map { it.id }.toSet()
         old.values.filter { it.id !in kept }.forEach { it.release() }
-        slotOutputs.keys.retainAll(kept)
+        router.retain(kept)
         slots.forEach { it.pipeline.latencyMs = s.ingestLatencyMs }
         cameraSlots = slots
         rtmpServer?.sinks = sinkMap()
@@ -334,44 +338,13 @@ class StreamController(private val context: Context) : ConnectChecker {
         return overlaySurfaces[layer.id]
     }
 
-    /**
-     * Points every camera's decoder at its Surface. A Surface takes only one producer at a time, so decoders
-     * that move let go first, and attaching waits until every pending let-go is done. [then] runs after that.
-     */
+    /** Hands the on-air camera's sound to the stream and points every decoder at its Surface; then [then]. */
     private fun routeVideo(then: (() -> Unit)? = null) {
-        then?.let { afterRoute += it }
         val audio = audioSlot()
         for (slot in cameraSlots) {
             slot.pipeline.audioOut = if (slot === audio) { pcm -> ingestAudioSource.setBuffer(pcm) } else null
         }
-        for (slot in cameraSlots) {
-            val current = slotOutputs[slot.id] ?: continue
-            if (current === targetSurface(slot)) continue
-            slotOutputs[slot.id] = null
-            inflightDetaches++
-            slot.pipeline.setOutput(null) {
-                main.post {
-                    inflightDetaches--
-                    if (inflightDetaches == 0) attachOutputs()
-                }
-            }
-        }
-        if (inflightDetaches == 0) attachOutputs()
-    }
-
-    private fun attachOutputs() {
-        val inUse = slotOutputs.values.filterNotNull().toMutableSet()
-        for (slot in cameraSlots) {
-            if (slotOutputs[slot.id] != null) continue
-            val target = targetSurface(slot) ?: continue
-            if (target in inUse) continue
-            slotOutputs[slot.id] = target
-            inUse += target
-            slot.pipeline.setOutput(target)
-        }
-        val done = afterRoute.toList()
-        afterRoute.clear()
-        done.forEach { it() }
+        router.route(then)
     }
 
     /**
@@ -454,7 +427,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         if (stream?.getGlInterface()?.isRunning != false) return
         releasePhoneCameras()
         releaseBrowsers()
-        releaseBlackoutMedia()
+        statusCover.release()
         sceneGeneration++ // Surfaces still on their way from the old pipeline no longer count
         overlaySurfaces = emptyMap()
         routeVideo()
@@ -1275,66 +1248,19 @@ class StreamController(private val context: Context) : ConnectChecker {
 
     /** Last filters of the chain: what viewers see for blackout and mute (see [applyBlackout]). */
     private var statusFilters: List<BaseFilterRender> = emptyList()
-    /** The user's blackout picture/GIF/video while it is on air. */
-    private var blackoutMedia: com.irlstream.app.scene.BlackoutMedia? = null
-
-    private fun releaseBlackoutMedia() {
-        blackoutMedia?.release()
-        blackoutMedia = null
-    }
+    private val statusCover = StatusCover { statusText = it }
 
     /**
-     * Blackout: the user's picture, GIF or video, or a scene of theirs (switched in [toggleBlackout]), else a
-     * black picture with the blackout symbol (and the muted-mic symbol when muted too). Mic muted alone: the
-     * picture stays, with a muted-mic badge in the top-left corner. The preview shows the same as the stream.
-     * New filters every time: one that was in a stopped GL pipeline is not reused. The old cover stays until the new
-     * one takes its place, so nothing shows in between.
+     * Puts the blackout and mute cover on air (see [StatusCover]; a blackout scene is switched in
+     * [toggleBlackout]). The preview shows the same as the stream. The old cover stays until the new one takes its
+     * place, so nothing shows in between.
      */
     private fun applyBlackout() {
         if (stream == null) return
-        releaseBlackoutMedia()
-        statusFilters = newStatusFilters()
+        statusFilters = statusCover.filters(settings, blackout, muted)
         showFilters()
     }
 
-    private fun newStatusFilters(): List<BaseFilterRender> {
-        if (!videoBlackedOut && !muted) return emptyList()
-        val frameW = settings.resolution.width.coerceAtLeast(1).toFloat()
-        val frameH = settings.resolution.height.coerceAtLeast(1).toFloat()
-        val badge = {
-            ImageObjectFilterRender().apply {
-                setImage(com.irlstream.app.scene.StatusSymbols.mutedBadge(256))
-                val w = 7f
-                setScale(w, w * frameW / frameH)
-                setPosition(2f, 3f)
-            }
-        }
-        if (!videoBlackedOut) return listOf(badge())
-        if (blackout is Blackout.OnScene) return if (muted) listOf(badge()) else emptyList()
-        val path = settings.blackoutMediaPath
-        if (settings.blackoutMode == BlackoutMode.MEDIA && path != null) {
-            val media = com.irlstream.app.scene.BlackoutMedia.create(
-                path,
-                video = settings.blackoutMediaKind == BlackoutMediaKind.VIDEO,
-                frameW = 1280,
-                frameH = (1280 * frameH / frameW).toInt(),
-                fill = settings.blackoutFill,
-                onError = { main.post { statusText = "Cannot play the blackout video" } },
-            )
-            if (media != null) {
-                blackoutMedia = media
-                return media.filters + if (muted) listOf(badge()) else emptyList()
-            }
-            statusText = "Cannot show the blackout picture"
-        }
-        return listOf(
-            ImageObjectFilterRender().apply {
-                setImage(com.irlstream.app.scene.StatusSymbols.blackout(1280, (1280 * frameH / frameW).toInt(), muted))
-                setScale(100f, 100f)
-                setPosition(0f, 0f)
-            },
-        )
-    }
     fun toggleMute() {
         muted = !muted
         if (muted) micSource.mute() else micSource.unMute()
@@ -1371,7 +1297,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         stopPreview()
         releasePhoneCameras()
         releaseBrowsers()
-        releaseBlackoutMedia()
+        statusCover.release()
         (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         rtmpServer?.stop()
         rtmpServer = null
