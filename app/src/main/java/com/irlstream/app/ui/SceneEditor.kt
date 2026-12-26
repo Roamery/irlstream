@@ -698,7 +698,7 @@ private fun LayerProperties(controller: StreamController, state: SceneEditorStat
     }
     if (layer.kind == LayerKind.BROWSER) BrowserFields(layer, onChange)
     if (layer.kind == LayerKind.FRONT_CAMERA) {
-        if (controller.frontPaused) {
+        if (controller.phone.frontPaused) {
             Text("Off while 5x is selected. It comes back with another zoom.", fontSize = 12.sp, color = Color(0xFFFFC107))
         }
         ToggleRow("Mirror", layer.mirror) { onChange(layer.copy(mirror = it)) }

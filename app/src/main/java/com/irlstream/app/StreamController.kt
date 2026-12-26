@@ -1,10 +1,7 @@
 package com.irlstream.app
 
 import android.content.Context
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +12,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.irlstream.app.abr.AdaptiveBitrate
+import com.irlstream.app.video.PhoneCameras
+import com.irlstream.app.video.Orientation
 import com.irlstream.app.video.VideoRouter
 import com.irlstream.app.scene.StatusCover
 import com.irlstream.app.chat.TwitchSession
@@ -40,8 +39,6 @@ import com.pedro.common.ConnectChecker
 import com.pedro.common.VideoCodec
 import com.pedro.encoder.input.sources.audio.BufferAudioSource
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
-import com.pedro.encoder.input.sources.video.Camera2Source
-import com.pedro.encoder.input.video.Camera2ApiManager
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.generic.GenericStream
 import android.graphics.BitmapFactory
@@ -58,7 +55,6 @@ import com.pedro.library.util.QueueAwareBitrateAdapter
 private const val TAG = "stream"
 private const val TEXT_SIZE = 64f
 private const val MIN_VIDEO_BITRATE = 250_000
-private val ZOOM_TOKEN = Any()
 
 /**
  * Owns the capture/encode/transport pipeline. RootEncoder's GenericStream does OpenGL preview,
@@ -69,7 +65,6 @@ class StreamController(private val context: Context) : ConnectChecker {
     private val main = Handler(Looper.getMainLooper())
     private var stream: GenericStream? = null
     private var previewView: SurfaceView? = null
-    private val cameraSource by lazy { Camera2Source(context) }
     /** Lines the phone camera and mic up with the external cameras. */
     val sync by lazy { com.irlstream.app.sync.CameraSync(context) { cameraSlots } }
     /** Level of the phone microphone (silent while muted, like on air), for the meters on the main screen. */
@@ -110,25 +105,17 @@ class StreamController(private val context: Context) : ConnectChecker {
     private var blackout by mutableStateOf<Blackout>(Blackout.Off)
     /** The blackout button is on: viewers don't see the scene that was on air; everything stays connected. */
     val videoBlackedOut: Boolean get() = blackout.active
-    var torch by mutableStateOf(false)
-        private set
     var liveSinceMs by mutableStateOf(0L)
         private set
-    /** Physical back lenses the user can lock to (empty if the phone has only one). */
-    var lenses by mutableStateOf<List<Lens>>(emptyList())
-        private set
-    var onBackCamera by mutableStateOf(true)
-        private set
-
-    // --- Phone cameras in scenes: the back camera is the stream's own source (or a layer); the front one a layer ---
-    /** True while the scene wants the front camera but it is off, because 5x (or the phone) rules it out. */
-    var frontPaused by mutableStateOf(false)
-        private set
-    private var frontCamera: com.irlstream.app.scene.PhoneCamera? = null
-    /** The back camera as a layer, while an external camera is the background. */
-    private var backCamera: com.irlstream.app.scene.PhoneCamera? = null
-    /** The physical lens the stream's back camera was opened with (null = the phone's own choice, by zoom). */
-    private var openedLens: String? = null
+    private val orientation = Orientation(context)
+    /** The phone's own cameras: which run, the lens, zoom and torch. */
+    val phone = PhoneCameras(
+        context,
+        settings = { settings },
+        usingIngest = { usingIngest },
+        layerSurface = { overlaySurfaces[it] },
+        onMessage = { statusText = it },
+    )
 
     // --- External cameras: RTMP ingest, one stream key and decoder each; DJI ones also over Bluetooth ---
     /** One per camera in settings, same order. */
@@ -357,8 +344,8 @@ class StreamController(private val context: Context) : ConnectChecker {
         val layers = scene?.layers?.filter { it.visible }.orEmpty().filter {
             // While the front camera is off, a back camera box over the phone background would just repeat it.
             when (it.kind) {
-                LayerKind.FRONT_CAMERA -> frontOn
-                LayerKind.BACK_CAMERA -> usingIngest || !frontPaused
+                LayerKind.FRONT_CAMERA -> phone.frontOn
+                LayerKind.BACK_CAMERA -> usingIngest || !phone.frontPaused
                 else -> true
             }
         }
@@ -425,7 +412,7 @@ class StreamController(private val context: Context) : ConnectChecker {
     /** After something that may have stopped the GL pipeline: lets go of everything that drew into its Surfaces. */
     private fun releaseIfGlStopped() {
         if (stream?.getGlInterface()?.isRunning != false) return
-        releasePhoneCameras()
+        phone.release()
         releaseBrowsers()
         statusCover.release()
         sceneGeneration++ // Surfaces still on their way from the old pipeline no longer count
@@ -443,7 +430,7 @@ class StreamController(private val context: Context) : ConnectChecker {
                         if (generation == sceneGeneration && overlayFilters[layer.id] === filter) {
                             overlaySurfaces = overlaySurfaces + (layer.id to surface)
                             routeVideo()
-                            feedPhoneCameras()
+                            phone.feedLayers()
                         }
                     }
                 }
@@ -609,8 +596,8 @@ class StreamController(private val context: Context) : ConnectChecker {
                 // The back camera shown again is the finished background, already upright.
                 turns = when {
                     // Unmirrored, the front sensor's picture arrives half a turn from the back one's.
-                    layer.kind == LayerKind.FRONT_CAMERA -> displayTurns() + 2
-                    layer.kind == LayerKind.BACK_CAMERA && usingIngest -> displayTurns()
+                    layer.kind == LayerKind.FRONT_CAMERA -> orientation.turns() + 2
+                    layer.kind == LayerKind.BACK_CAMERA && usingIngest -> orientation.turns()
                     else -> 0
                 },
                 mirror = layer.kind == LayerKind.FRONT_CAMERA && layer.mirror,
@@ -621,11 +608,6 @@ class StreamController(private val context: Context) : ConnectChecker {
         filter.setScale(rect.width() * 100f, rect.height() * 100f)
         filter.setPosition(layer.x, layer.y)
     }
-
-    /** The lens the back camera is locked to: the saved choice, else the main lens. */
-    val activeLensId: String?
-        get() = settings.backLensId?.takeIf { id -> lenses.any { it.id == id } }
-            ?: CameraLenses.mainLens(lenses)?.id
 
     /** One full try at reaching the receiver, with everything that exists only for it. */
     private inner class Attempt : SrtlaClientListener {
@@ -695,19 +677,19 @@ class StreamController(private val context: Context) : ConnectChecker {
     fun attachView(view: SurfaceView) {
         previewView = view
         if (stream == null) {
-            stream = GenericStream(context, this, cameraSource, micSource).apply {
+            stream = GenericStream(context, this, phone.source, micSource).apply {
                 getGlInterface().autoHandleOrientation = true
                 // Keep drawing when the background has no new frames, so layers (other cameras) stay live.
                 getGlInterface().setForceRender(true, 30)
                 // Show the whole frame (black bars on wider screens), so layers are placed where the stream has them.
                 getGlInterface().setAspectRatioMode(com.pedro.encoder.utils.gl.AspectRatioMode.Adjust)
             }
-            lenses = CameraLenses.backLenses(context)
+            phone.findLenses()
             settings = settings.withSceneInput()
             (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, main)
             syncCameras()
             applyServer()
-            closeUnwantedPhoneCameras()
+            phone.closeUnwanted()
             applyInput()
             applyScene()
         }
@@ -742,207 +724,28 @@ class StreamController(private val context: Context) : ConnectChecker {
         val view = previewView ?: return
         if (s.isOnPreview) return
         if (s.isStreaming || prepare()) {
-            onBackCamera = cameraSource.getCameraFacing() == CameraHelper.Facing.BACK
-            if (hasPhoneSources && !onBackCamera && !s.isStreaming) {
-                cameraSource.switchCamera()
-                onBackCamera = true
-            }
-            // Lock the back camera to one physical lens so the phone can't switch lenses on its own.
-            openedLens = wantedLens()
-            apiManager()?.setPhysicalCamera(openedLens)
+            phone.beforePreview(streaming = s.isStreaming)
             // A stopped GL pipeline drops its filters, so draw the scene's layers again.
             if (!s.getGlInterface().isRunning) prepareGl()
             s.startPreview(view)
             previewedView = view
-            if (openedLens == null && onBackCamera) applyZoom(sharedZoom())
-            feedPhoneCameras()
+            phone.afterPreview()
             syncMicMeter()
         } else {
             statusText = "Camera/encoder setup failed"
         }
     }
 
-    /** RootEncoder keeps its Camera2 manager private; we need it to set the lens before the camera opens. */
-    private fun apiManager(): Camera2ApiManager? = runCatching {
-        Camera2Source::class.java.getDeclaredField("camera").apply { isAccessible = true }
-            .get(cameraSource) as Camera2ApiManager
-    }.onFailure { Log.w(TAG, "No access to camera manager", it) }.getOrNull()
-
     fun selectLens(id: String) {
-        if (id == activeLensId) return
+        if (id == phone.activeLensId) return
         updateSettings(settings.copy(backLensId = id))
-    }
-
-    // --- Which phone cameras run, and how ---
-
-    private fun sceneHas(kind: LayerKind) = settings.activeScene?.layers?.any { it.kind == kind && it.visible } == true
-
-    /** The scene on air has a phone camera source; the stream's own phone camera is then always the back one. */
-    val hasPhoneSources: Boolean
-        get() = settings.activeScene?.layers?.any { it.kind == LayerKind.FRONT_CAMERA || it.kind == LayerKind.BACK_CAMERA } == true
-
-    /** Whether the zoom buttons have something to act on. */
-    val backCameraShown: Boolean get() = if (usingIngest) sceneHas(LayerKind.BACK_CAMERA) else onBackCamera
-
-    private val cameraManager by lazy { context.getSystemService(Context.CAMERA_SERVICE) as CameraManager }
-
-    private fun phoneCameraId(facing: Int): String? = cameraManager.cameraIdList.firstOrNull {
-        cameraManager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing
-    }
-
-    private val canRunBoth: Boolean by lazy {
-        val back = phoneCameraId(CameraCharacteristics.LENS_FACING_BACK)
-        val front = phoneCameraId(CameraCharacteristics.LENS_FACING_FRONT)
-        Build.VERSION.SDK_INT >= 30 && back != null && front != null &&
-            runCatching { cameraManager.concurrentCameraIds.any { back in it && front in it } }.getOrDefault(false)
-    }
-
-    private val activeLens: Lens? get() = lenses.firstOrNull { it.id == activeLensId }
-
-    /** The back camera is on screen, either as the background or as a layer. */
-    private val backNeeded: Boolean get() = !usingIngest || sceneHas(LayerKind.BACK_CAMERA)
-
-    /**
-     * The front camera runs for this scene. Two cameras only work when the back one is not locked to a lens, and
-     * the telephoto is then out of reach, so choosing it switches the front camera off until another zoom.
-     */
-    private val frontOn: Boolean
-        get() = sceneHas(LayerKind.FRONT_CAMERA) && (!backNeeded || (canRunBoth && (activeLens?.zoom ?: 1f) < 2f))
-
-    /** The zoom ratio standing in for the chosen lens while both cameras run. */
-    private fun sharedZoom(): Float {
-        val zoom = activeLens?.zoom ?: 1f
-        if (zoom >= 0.99f) return 1f
-        val id = phoneCameraId(CameraCharacteristics.LENS_FACING_BACK) ?: return 1f
-        val range = if (Build.VERSION.SDK_INT >= 30) {
-            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        } else {
-            null
-        }
-        return range?.lower ?: 1f
-    }
-
-    /** Closes what the scene no longer wants, before the stream's own camera or the other one opens. */
-    private fun closeUnwantedPhoneCameras() {
-        if (!frontOn) {
-            frontCamera?.close()
-            frontCamera = null
-        }
-        if (!usingIngest || !sceneHas(LayerKind.BACK_CAMERA)) {
-            backCamera?.close()
-            backCamera = null
-        }
-        val paused = sceneHas(LayerKind.FRONT_CAMERA) && !frontOn
-        if (paused && !frontPaused && !canRunBoth) statusText = "This phone cannot run both cameras at once"
-        frontPaused = paused
-    }
-
-    /** The lens the stream's own back camera must be opened with: locked, or free while the front one runs. */
-    private fun wantedLens(): String? = if (onBackCamera && !(frontOn && backNeeded)) activeLensId else null
-
-    /** Brings the stream's own phone camera in line with the scene and the chosen zoom. */
-    private fun applyBackLens() {
-        val s = stream ?: return
-        if (s.videoSource !== cameraSource) return
-        try {
-            if (!onBackCamera && hasPhoneSources) {
-                openedLens = null
-                apiManager()?.setPhysicalCamera(null)
-                cameraSource.switchCamera()
-                onBackCamera = true
-                torch = false
-            }
-            if (!onBackCamera) return
-            val lens = wantedLens()
-            if (lens != openedLens) {
-                openedLens = lens
-                apiManager()?.setPhysicalCamera(lens)
-                if (cameraSource.isRunning()) {
-                    if (lens != null) {
-                        cameraSource.openPhysicalCamera(lens)
-                    } else {
-                        phoneCameraId(CameraCharacteristics.LENS_FACING_BACK)?.let { cameraSource.openCameraId(it) }
-                    }
-                    torch = false
-                }
-            }
-            if (lens == null) applyZoom(sharedZoom())
-        } catch (e: Exception) {
-            Log.w(TAG, "Cannot open lens", e)
-            statusText = "Cannot use that lens"
-        }
-    }
-
-    /** A camera that is still opening drops the zoom, so it is set a few times over the first seconds. */
-    private fun applyZoom(ratio: Float) {
-        main.removeCallbacksAndMessages(ZOOM_TOKEN)
-        for (delay in longArrayOf(0, 150, 400, 800, 1500, 3000)) {
-            main.postAtTime(
-                { if (openedLens == null && onBackCamera) runCatching { cameraSource.setZoom(ratio) } },
-                ZOOM_TOKEN,
-                SystemClock.uptimeMillis() + delay,
-            )
-        }
-    }
-
-    /** Points the phone camera layers' own cameras at their layer Surfaces. */
-    private fun feedPhoneCameras() {
-        val layers = settings.activeScene?.layers.orEmpty()
-        fun surfaceOf(kind: LayerKind) = layers.firstOrNull { it.kind == kind && it.visible }?.let { overlaySurfaces[it.id] }
-
-        val front = surfaceOf(LayerKind.FRONT_CAMERA)
-        if (frontOn && front != null) {
-            val id = phoneCameraId(CameraCharacteristics.LENS_FACING_FRONT) ?: return
-            val camera = frontCamera ?: com.irlstream.app.scene.PhoneCamera(context, id) {
-                statusText = "Cannot open the front camera"
-            }.also { frontCamera = it }
-            camera.show(front, null, 1f, settings.fps)
-        } else {
-            frontCamera?.show(null, null, 1f, settings.fps)
-        }
-
-        val back = surfaceOf(LayerKind.BACK_CAMERA)
-        if (usingIngest && back != null) {
-            val id = phoneCameraId(CameraCharacteristics.LENS_FACING_BACK) ?: return
-            val camera = backCamera ?: com.irlstream.app.scene.PhoneCamera(context, id) {
-                statusText = "Cannot open the back camera"
-            }.also { backCamera = it }
-            val shared = frontOn
-            camera.show(back, if (shared) null else activeLensId, if (shared) sharedZoom() else 1f, settings.fps)
-        } else {
-            backCamera?.show(null, null, 1f, settings.fps)
-        }
-    }
-
-    private fun releasePhoneCameras() {
-        frontCamera?.close()
-        frontCamera = null
-        backCamera?.close()
-        backCamera = null
-    }
-
-    /** Quarter turns that stand a camera picture upright for the way the phone is held. */
-    private fun displayTurns(): Int {
-        return if (landscapeOrientation() == 180) 1 else 3
-    }
-
-    private var lastLandscape = 0
-
-    /**
-     * RootEncoder's camera orientation for the way the phone is held: 0 or 180. The app is landscape only, but behind
-     * the home or lock screen the display is upright; then this is the way it was before, so the stream stays wide.
-     */
-    private fun landscapeOrientation(): Int {
-        val now = CameraHelper.getCameraOrientation(context)
-        if (now == 0 || now == 180) lastLandscape = now
-        return lastLandscape
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
-            landscapeOrientation() // remember it for when the display is upright
+            orientation.landscape() // remember it for when the display is upright
             for (layer in settings.activeScene?.layers.orEmpty()) overlayFilters[layer.id]?.let { place(it, layer) }
         }
     }
@@ -1025,12 +828,12 @@ class StreamController(private val context: Context) : ConnectChecker {
         val s = stream ?: return
         syncCameras()
         applyServer()
-        closeUnwantedPhoneCameras()
+        phone.closeUnwanted()
         applyInput()
-        applyBackLens()
+        phone.applyLens(isSource = s.videoSource === phone.source)
         routeVideo()
         applyScene()
-        feedPhoneCameras()
+        phone.feedLayers()
         if (blackoutChanged && videoBlackedOut) applyBlackout()
         if (needsRestart && !s.isStreaming && s.isOnPreview) {
             s.stopPreview()
@@ -1062,13 +865,10 @@ class StreamController(private val context: Context) : ConnectChecker {
         try {
             if (usingIngest) {
                 if (s.videoSource !== ingestVideoSource) s.changeVideoSource(ingestVideoSource)
-                torch = false
-            } else {
-                if (s.videoSource !== cameraSource) {
-                    openedLens = wantedLens()
-                    apiManager()?.setPhysicalCamera(openedLens)
-                    s.changeVideoSource(cameraSource)
-                }
+                phone.torchWentOut()
+            } else if (s.videoSource !== phone.source) {
+                phone.lockLens()
+                s.changeVideoSource(phone.source)
             }
             val audio = if (audioSlot() != null) ingestAudioSource else micSource
             if (s.audioSource !== audio) {
@@ -1092,7 +892,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         if (!s.isStreaming && micSource.isRunning()) micSource.stop()
         return try {
             s.setVideoCodec(if (st.codec == Codec.H265) VideoCodec.H265 else VideoCodec.H264)
-            val rotation = landscapeOrientation()
+            val rotation = orientation.landscape()
             val videoOk = s.prepareVideo(
                 width = st.resolution.width,
                 height = st.resolution.height,
@@ -1176,7 +976,7 @@ class StreamController(private val context: Context) : ConnectChecker {
         if (starts && !usingIngest && (display == 90 || display == 270)) {
             // Starting took over the upright home or lock screen; keep the picture the way the app shows it.
             gl.setIsPortrait(false)
-            gl.setCameraOrientation(if (landscapeOrientation() == 0) 270 else 90)
+            gl.setCameraOrientation(if (orientation.landscape() == 0) 270 else 90)
         }
     }
 
@@ -1268,34 +1068,10 @@ class StreamController(private val context: Context) : ConnectChecker {
         applyBlackout()
     }
 
-    fun switchCamera() {
-        if (usingIngest || hasPhoneSources) return
-        try {
-            val toBack = cameraSource.getCameraFacing() != CameraHelper.Facing.BACK
-            openedLens = if (toBack) activeLensId else null
-            apiManager()?.setPhysicalCamera(openedLens)
-            cameraSource.switchCamera()
-            onBackCamera = cameraSource.getCameraFacing() == CameraHelper.Facing.BACK
-            torch = false
-        } catch (e: Exception) {
-            statusText = "Cannot switch camera"
-        }
-    }
-
-    fun toggleTorch() {
-        if (usingIngest) return
-        try {
-            if (cameraSource.isLanternEnabled()) cameraSource.disableLantern() else cameraSource.enableLantern()
-            torch = cameraSource.isLanternEnabled()
-        } catch (e: Exception) {
-            statusText = "No torch on this camera"
-        }
-    }
-
     fun release() {
         goOffline()
         stopPreview()
-        releasePhoneCameras()
+        phone.release()
         releaseBrowsers()
         statusCover.release()
         (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)

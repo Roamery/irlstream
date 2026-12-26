@@ -180,7 +180,7 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
         }
 
         // Vertical zoom column, left of the button column (72 dp GO LIVE button + 12 dp margin).
-        if (!editingScene && controller.backCameraShown && controller.lenses.size > 1) {
+        if (!editingScene && controller.phone.backCameraShown && controller.phone.lenses.size > 1) {
             LensPicker(controller, Modifier.align(Alignment.CenterEnd).padding(end = 96.dp))
         }
 
@@ -193,12 +193,12 @@ fun MainScreen(controller: StreamController, permissionsGranted: Boolean, onRequ
                 Icon(Icons.Filled.Settings, "Settings", tint = Color.White)
             }
             if (!controller.usingIngest) {
-                RoundButton(onClick = controller::toggleTorch) {
-                    Icon(if (controller.torch) Icons.Filled.FlashlightOn else Icons.Filled.FlashlightOff, "Torch", tint = Color.White)
+                RoundButton(onClick = controller.phone::toggleTorch) {
+                    Icon(if (controller.phone.torch) Icons.Filled.FlashlightOn else Icons.Filled.FlashlightOff, "Torch", tint = Color.White)
                 }
                 // A scene with phone camera sources decides itself which camera is where.
-                if (!controller.hasPhoneSources) {
-                    RoundButton(onClick = controller::switchCamera) {
+                if (!controller.phone.hasPhoneSources) {
+                    RoundButton(onClick = controller.phone::switchCamera) {
                         Icon(Icons.Filled.Cameraswitch, "Switch camera", tint = Color.White)
                     }
                 }
@@ -269,13 +269,13 @@ private fun RoundButton(
 
 @Composable
 private fun LensPicker(controller: StreamController, modifier: Modifier) {
-    val active = controller.activeLensId
+    val active = controller.phone.activeLensId
     Column(
         modifier = modifier.clip(RoundedCornerShape(24.dp)).background(Color(0x88000000)).padding(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Longest zoom on top, like a zoom slider.
-        for (lens in controller.lenses.reversed()) {
+        for (lens in controller.phone.lenses.reversed()) {
             val selected = lens.id == active
             Box(
                 modifier = Modifier
