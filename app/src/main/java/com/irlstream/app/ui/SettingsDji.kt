@@ -30,7 +30,9 @@ import androidx.compose.ui.unit.dp
 import com.irlstream.app.AppSettings
 import com.irlstream.app.ExternalCamera
 import com.irlstream.app.ingest.LocalAddresses
+import androidx.compose.material3.Switch
 import com.irlstream.app.dji.BluetoothPermissions
+import com.irlstream.app.dji.CameraNetwork
 import com.irlstream.app.dji.DjiFoundDevice
 import com.irlstream.app.dji.DjiScanner
 import com.irlstream.app.dji.DjiStabilization
@@ -110,6 +112,20 @@ internal fun DjiSection(s: AppSettings, update: (AppSettings) -> Unit) {
     val djiCameras = s.cameras.filter { it.isDji }
     if (djiCameras.isEmpty()) return
 
+    val networkPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        if (result.values.all { it }) update(s.copy(djiOwnNetwork = true))
+    }
+    if (CameraNetwork.supported) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("Let the app open its own Wi-Fi for the cameras (experimental)", modifier = Modifier.weight(1f))
+            Switch(
+                checked = s.djiOwnNetwork,
+                onCheckedChange = { on ->
+                    if (on) networkPermission.launch(CameraNetwork.permissions) else update(s.copy(djiOwnNetwork = false))
+                },
+            )
+        }
+    }
     Text("Wi-Fi the cameras join (your phone's hotspot, or the Wi-Fi the phone is on)", style = MaterialTheme.typography.bodySmall)
     var showPassword by remember { mutableStateOf(false) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

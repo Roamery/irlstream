@@ -15,6 +15,9 @@ import com.irlstream.app.state.DjiReconnect
 
 private const val TAG = "stream"
 
+/** What a DJI camera is told: the Wi-Fi to join and where to publish. */
+data class CameraTarget(val ssid: String, val password: String, val url: String)
+
 /**
  * One external camera at run time: its RTMP ingest pipeline (always decoding, so switching to it is instant)
  * and, for a DJI camera, its Bluetooth control with automatic reconnect.
@@ -24,8 +27,10 @@ class CameraSlot(
     camera: ExternalCamera,
     latencyMs: Int,
     private val settings: () -> AppSettings,
-    /** The RTMP URL this camera should publish to, or null while the phone has no usable network. */
-    private val rtmpUrl: (ExternalCamera) -> String?,
+    /** The network and RTMP URL for this camera, or null while the phone has no usable network. */
+    private val target: (ExternalCamera) -> CameraTarget?,
+    /** The camera is no longer wanted. */
+    private val onIdle: () -> Unit,
     private val onMessage: (String) -> Unit,
 ) {
     /** Own handler, so the stream controller clearing its handler never stops this camera's watchdog. */
@@ -104,13 +109,14 @@ class CameraSlot(
             DjiReconnect.Action.DisconnectDevice -> device?.disconnect()
             is DjiReconnect.Action.Message -> onMessage(action.text(name))
         }
+        if (!step.state.wanted) onIdle()
     }
 
     private fun attempt() {
         val s = settings()
         val address = camera.djiAddress ?: return
-        val url = rtmpUrl(camera)
-        if (url == null) {
+        val to = target(camera)
+        if (to == null) {
             reconnect = reconnect.noNetwork()
             return
         }
@@ -119,9 +125,9 @@ class CameraSlot(
             DjiStartConfig(
                 address = address,
                 model = camera.djiModel,
-                wifiSsid = s.djiWifiSsid,
-                wifiPassword = s.djiWifiPassword,
-                rtmpUrl = url,
+                wifiSsid = to.ssid,
+                wifiPassword = to.password,
+                rtmpUrl = to.url,
                 height = s.djiHeight,
                 fps = s.djiFps,
                 bitrateKbps = s.djiBitrateKbps,

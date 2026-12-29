@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.irlstream.app.dji.CameraNetwork
 import com.irlstream.app.ingest.LocalAddresses
 import com.irlstream.app.ingest.RtmpServer
 
@@ -28,6 +29,7 @@ class ExternalCameras(
         private set
     private var server: RtmpServer? = null
     private var serverPort: Int? = null
+    private val network = CameraNetwork(context)
 
     fun slot(id: String): CameraSlot? = slots.firstOrNull { it.id == id }
 
@@ -38,6 +40,7 @@ class ExternalCameras(
     fun apply() {
         syncSlots()
         applyServer()
+        if (!settings().djiOwnNetwork) network.stop()
     }
 
     private fun syncSlots() {
@@ -49,7 +52,8 @@ class ExternalCameras(
                 camera = cam,
                 latencyMs = s.ingestLatencyMs,
                 settings = settings,
-                rtmpUrl = { djiRtmpUrl(it) },
+                target = { djiTarget(it) },
+                onIdle = { if (slots.none { slot -> slot.djiWanted }) network.stop() },
                 onMessage = onMessage,
             ).also { it.pipeline.muted = muted() }
         }
@@ -85,6 +89,16 @@ class ExternalCameras(
         serverPort = null
     }
 
+    private fun djiTarget(cam: ExternalCamera): CameraTarget? {
+        val s = settings()
+        // A custom URL points past this phone, which the app's own network cannot reach.
+        if (s.djiOwnNetwork && cam.customUrl.isBlank()) {
+            val own = network.ensure() ?: return null
+            return CameraTarget(own.ssid, own.password, "rtmp://${own.phoneIp}:${s.rtmpServerPort}/live/${cam.streamKey}")
+        }
+        return djiRtmpUrl(cam, s)?.let { CameraTarget(s.djiWifiSsid, s.djiWifiPassword, it) }
+    }
+
     /** The RTMP URL a DJI camera should publish to: its custom URL, else this phone's server (hotspot address first). */
     fun djiRtmpUrl(cam: ExternalCamera, s: AppSettings = settings()): String? {
         if (cam.customUrl.isNotBlank()) return cam.customUrl.trim()
@@ -103,6 +117,7 @@ class ExternalCameras(
 
     fun release() {
         stopServer()
+        network.stop()
         slots.forEach { it.release() }
         slots = emptyList()
     }

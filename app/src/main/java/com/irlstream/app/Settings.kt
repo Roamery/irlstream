@@ -138,6 +138,8 @@ data class AppSettings(
     val djiWifiPassword: String = "",
     /** Network interface whose IP goes into the camera's RTMP URL; empty = automatic (hotspot first). */
     val djiInterface: String = "",
+    /** DJI cameras join a network the app opens itself (dji/CameraNetwork) instead of the one above. */
+    val djiOwnNetwork: Boolean = false,
     val djiHeight: Int = 1080,
     val djiFps: Int = 30,
     val djiBitrateKbps: Int = 6000,

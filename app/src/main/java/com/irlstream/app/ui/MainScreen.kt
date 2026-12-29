@@ -54,6 +54,7 @@ import com.irlstream.app.StreamController
 import android.view.SurfaceView
 import com.irlstream.app.VideoInput
 import com.irlstream.app.dji.BluetoothPermissions
+import com.irlstream.app.dji.CameraNetwork
 import com.irlstream.app.dji.DjiState
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -330,10 +331,15 @@ private fun DjiButton(controller: StreamController, slot: CameraSlot) {
             .clickable {
                 if (wanted || state.busy) {
                     controller.stopDjiCamera(slot.id)
-                } else if (BluetoothPermissions.granted(context)) {
+                } else if (BluetoothPermissions.granted(context) &&
+                    (!controller.settings.djiOwnNetwork || CameraNetwork.granted(context))
+                ) {
                     controller.startDjiCamera(slot.id)
                 } else {
-                    launcher.launch(BluetoothPermissions.needed)
+                    launcher.launch(
+                        if (controller.settings.djiOwnNetwork) BluetoothPermissions.needed + CameraNetwork.permissions
+                        else BluetoothPermissions.needed,
+                    )
                 }
             }
             .padding(horizontal = 9.dp, vertical = 4.dp),

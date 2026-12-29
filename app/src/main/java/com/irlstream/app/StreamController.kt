@@ -138,7 +138,8 @@ class StreamController(private val context: Context) {
     fun startDjiCamera(id: String) {
         val slot = cameras.slot(id) ?: return
         val s = settings
-        if (!slot.camera.isDji || s.djiWifiSsid.isBlank()) {
+        val ownNetwork = s.djiOwnNetwork && slot.camera.customUrl.isBlank()
+        if (!slot.camera.isDji || (!ownNetwork && s.djiWifiSsid.isBlank())) {
             statusText = "Set up the DJI camera's Wi-Fi in settings first"
             return
         }

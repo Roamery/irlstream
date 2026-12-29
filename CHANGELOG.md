@@ -4,6 +4,7 @@ User-visible changes to IRL Stream, newest first, grouped by date.
 
 ## 2026-12-29
 
+- Experimental: the app can open its own Wi-Fi network for DJI cameras, for phones whose hotspot the camera cannot join (Settings, DJI cameras).
 - Fixed a DJI camera being restarted before it had time to send video when its start took more than 10 seconds.
 - Fixed starting a DJI camera sometimes failing right after the Bluetooth connection ("not a supported DJI camera") and retrying.
 - Fixed the address given to a DJI camera possibly being a mobile-data one that the camera cannot reach.

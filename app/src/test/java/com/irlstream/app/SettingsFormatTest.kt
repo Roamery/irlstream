@@ -26,7 +26,7 @@ class SettingsFormatTest {
           "cropBottom":4.0,"roundedEnabled":true,"cornerRadius":25.0,"clockSeconds":false,"statItems":"RTT,VIEWERS",
           "url":"https://example.invalid/w","browserWidth":800,"browserHeight":600}]}],
      "ingestLatencyMs":500,"ingestAudio":false,"twitchChannel":"someone","twitchClientId":"made-up-client",
-     "twitchViewerCount":false,"djiWifiSsid":"net","djiWifiPassword":"made-up","djiInterface":"wlan9","djiHeight":720,
+     "twitchViewerCount":false,"djiWifiSsid":"net","djiWifiPassword":"made-up","djiInterface":"wlan9","djiOwnNetwork":true,"djiHeight":720,
      "djiFps":30,"djiBitrateKbps":3000,"djiStabilization":"OFF"}
     """
 
@@ -72,6 +72,7 @@ class SettingsFormatTest {
         djiWifiSsid = "net",
         djiWifiPassword = "made-up",
         djiInterface = "wlan9",
+        djiOwnNetwork = true,
         djiHeight = 720,
         djiFps = 30,
         djiBitrateKbps = 3000,

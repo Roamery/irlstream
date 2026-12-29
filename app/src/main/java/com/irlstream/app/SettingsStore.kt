@@ -59,6 +59,7 @@ object SettingsStore {
         .put("djiWifiSsid", djiWifiSsid)
         .put("djiWifiPassword", djiWifiPassword)
         .put("djiInterface", djiInterface)
+        .put("djiOwnNetwork", djiOwnNetwork)
         .put("djiHeight", djiHeight)
         .put("djiFps", djiFps)
         .put("djiBitrateKbps", djiBitrateKbps)
@@ -101,6 +102,7 @@ object SettingsStore {
             djiWifiSsid = o.optString("djiWifiSsid", d.djiWifiSsid),
             djiWifiPassword = o.optString("djiWifiPassword", d.djiWifiPassword),
             djiInterface = o.optString("djiInterface", d.djiInterface),
+            djiOwnNetwork = o.optBoolean("djiOwnNetwork", d.djiOwnNetwork),
             djiHeight = o.optInt("djiHeight", d.djiHeight),
             djiFps = 30, // DJI live streams are capped at 30 fps
             djiBitrateKbps = o.optInt("djiBitrateKbps", d.djiBitrateKbps),
