@@ -4,6 +4,8 @@ User-visible changes to IRL Stream, newest first, grouped by date.
 
 ## 2026-12-29
 
+- Fixed starting a DJI camera sometimes failing right after the Bluetooth connection ("not a supported DJI camera") and retrying.
+- Fixed the address given to a DJI camera possibly being a mobile-data one that the camera cannot reach.
 - Fixed SRT and SRTLA never connecting ("ICMP Port Unreachable").
 - Fixed SRT and SRTLA not reconnecting after the network drops: the app now notices the server has gone quiet and connects again.
 

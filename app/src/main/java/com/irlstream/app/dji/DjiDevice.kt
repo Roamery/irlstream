@@ -106,6 +106,8 @@ class DjiDevice(
     private var battery: Int? = null
     private val pendingOps = ArrayDeque<() -> Boolean>()
     private var opBusy = false
+    /** Android may report the MTU twice per connection; a second service discovery would wipe the first one's result. */
+    private var discovering = false
     private val startTimeout = Runnable { fail(DjiState.TIMED_OUT) }
     private val stopTimeout = Runnable { reset(DjiState.IDLE) }
 
@@ -159,6 +161,7 @@ class DjiDevice(
         main.removeCallbacks(stopTimeout)
         pendingOps.clear()
         opBusy = false
+        discovering = false
         gatt?.let {
             runCatching { it.disconnect() }
             runCatching { it.close() }
@@ -174,6 +177,12 @@ class DjiDevice(
         Log.i(TAG, "State $state -> $s")
         state = s
         onUpdate(s, battery)
+    }
+
+    private fun discover(g: BluetoothGatt) {
+        if (discovering) return
+        discovering = true
+        g.discoverServices()
     }
 
     // --- GATT operations run one at a time ---
@@ -237,7 +246,7 @@ class DjiDevice(
                 if (g !== gatt) return@post
                 when (newState) {
                     BluetoothProfile.STATE_CONNECTED -> {
-                        if (!g.requestMtu(517)) g.discoverServices()
+                        if (!g.requestMtu(517)) discover(g)
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
                         Log.i(TAG, "Disconnected (status $status) in state $state")
@@ -265,7 +274,7 @@ class DjiDevice(
             main.post {
                 if (g !== gatt) return@post
                 Log.i(TAG, "MTU $mtu")
-                g.discoverServices()
+                discover(g)
             }
         }
 

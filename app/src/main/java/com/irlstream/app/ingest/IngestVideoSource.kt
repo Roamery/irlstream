@@ -55,6 +55,6 @@ object LocalAddresses {
             .flatMap { nif ->
                 nif.inetAddresses.toList().filterIsInstance<Inet4Address>().map { nif.name to it.hostAddress.orEmpty() }
             }
-            .filter { (name, _) -> !name.startsWith("rmnet") && !name.startsWith("ccmni") && !name.startsWith("dummy") && !name.startsWith("tun") }
+            .filter { (name, _) -> !name.startsWith("rmnet") && !name.startsWith("ccmni") && !name.startsWith("dummy") && !name.startsWith("tun") && !name.startsWith("v4-") }
     }.getOrDefault(emptyList())
 }
