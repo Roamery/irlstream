@@ -8,8 +8,8 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * Export / import of everything you set up: settings, stream profiles (with their keys), cameras, scenes and
- * the scene images, as one .zip. The Twitch sign-in is not included; you sign in again after an import.
+ * Export / import of everything you set up: settings, stream profiles, cameras, scenes and the scene images, as
+ * one .zip. Stream keys and passwords are left out ([BackupSecrets]), as is the Twitch sign-in.
  */
 object SettingsBackup {
     private const val SETTINGS = "settings.json"
@@ -20,7 +20,7 @@ object SettingsBackup {
         context.contentResolver.openOutputStream(to, "wt")!!.use { out ->
             ZipOutputStream(out).use { zip ->
                 zip.putNextEntry(ZipEntry(SETTINGS))
-                zip.write(SettingsStore.toJson(settings).toByteArray())
+                zip.write(BackupSecrets.strip(SettingsStore.toJson(settings)).toByteArray())
                 zip.closeEntry()
                 images.listFiles()?.filter { it.isFile }?.forEach { file ->
                     zip.putNextEntry(ZipEntry(IMAGES + file.name))
@@ -31,8 +31,11 @@ object SettingsBackup {
         }
     }
 
-    /** Reads a backup; images are restored into app storage. Returns the settings, or null if it is no backup. */
-    fun import(context: Context, from: Uri): AppSettings? {
+    /**
+     * Reads a backup; images are restored into app storage. What the file leaves out is taken from [current].
+     * Returns the settings, or null if it is no backup.
+     */
+    fun import(context: Context, from: Uri, current: AppSettings): AppSettings? {
         val images = File(context.filesDir, "images").apply { mkdirs() }
         var settings: AppSettings? = null
         context.contentResolver.openInputStream(from)!!.use { input ->
@@ -40,7 +43,9 @@ object SettingsBackup {
                 while (true) {
                     val entry = zip.nextEntry ?: break
                     when {
-                        entry.name == SETTINGS -> settings = SettingsStore.fromJson(zip.readBytes().decodeToString())
+                        entry.name == SETTINGS -> settings = SettingsStore.fromJson(
+                            BackupSecrets.restore(zip.readBytes().decodeToString(), SettingsStore.toJson(current)),
+                        )
                         entry.name.startsWith(IMAGES) && !entry.isDirectory -> {
                             val name = File(entry.name).name // no paths from the file, only a plain file name
                             if (name.isNotEmpty()) File(images, name).outputStream().use { zip.copyTo(it) }

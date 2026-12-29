@@ -33,23 +33,24 @@ internal fun BackupTab(s: AppSettings, update: (AppSettings) -> Unit) {
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         result = runCatching { com.irlstream.app.SettingsBackup.export(context, s, uri) }
-            .fold({ "Exported. Keep the file private: it contains your stream keys." }, { "Export failed: ${it.message}" })
+            .fold({ "Exported without stream keys and passwords." }, { "Export failed: ${it.message}" })
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val imported = runCatching { com.irlstream.app.SettingsBackup.import(context, uri) }.getOrNull()
+        val imported = runCatching { com.irlstream.app.SettingsBackup.import(context, uri, s) }.getOrNull()
         result = if (imported != null) {
             update(imported)
-            "Imported. Check it, then tap Save. Sign in with Twitch again in the Chat tab."
+            "Imported. Check keys and passwords, then tap Save. Sign in with Twitch again in the Chat tab."
         } else {
             "That file is not an IRL Stream backup."
         }
     }
     Text("Backup", style = MaterialTheme.typography.titleMedium)
     Text(
-        "Saves everything you set up into one file: stream profiles with their keys, cameras, scenes with their " +
-            "images, video and DJI settings. The Twitch sign-in is not included. The file contains your stream " +
-            "keys and Wi-Fi password, so keep it private.",
+        "Saves what you set up into one file: stream profiles, cameras, scenes with their images, video and DJI " +
+            "settings.\n\nStream keys and Wi-Fi passwords are not saved. Neither are the secret parts of " +
+            "addresses (including browser source links) or the Twitch sign-in. Importing keeps the ones already on " +
+            "this phone; on a new phone, enter them again.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
