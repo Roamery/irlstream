@@ -101,7 +101,7 @@ class RtmpServer(
                 input = DataInputStream(counter)
                 output = BufferedOutputStream(socket.getOutputStream(), 8192)
                 handshake()
-                Log.i(TAG, "Handshake done with $remote")
+                Log.w(TAG, "Handshake done with $remote")
                 sendControl(1, outChunkSize) // Set Chunk Size
                 while (!closed) readChunk()
             } catch (e: Exception) {
@@ -248,7 +248,7 @@ class RtmpServer(
                     sink = target
                     claimPublisher(key, this)
                     publishing = true
-                    Log.i(TAG, "Publishing from $remote as '$key'")
+                    Log.w(TAG, "Publishing from $remote")
                     target.onPublishStart(remote, key)
                 }
                 "FCUnpublish", "deleteStream", "closeStream" -> close()

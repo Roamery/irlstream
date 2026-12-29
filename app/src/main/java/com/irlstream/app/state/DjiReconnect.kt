@@ -23,6 +23,8 @@ sealed interface DjiReconnect {
         val nextAttemptAt: Long,
         /** The last attempt found no network to stream over. */
         val noNetwork: Boolean = false,
+        /** Since when this attempt's camera has said it is streaming; it needs a moment to connect. */
+        val streamingSince: Long? = null,
     ) : DjiReconnect
 
     sealed interface Video {
@@ -65,7 +67,8 @@ sealed interface DjiReconnect {
     /** Once a second while running. */
     fun tick(now: Long, videoOk: Boolean, device: DjiState, cameraEndedLive: Boolean, battery: Int?): Step {
         if (this !is Running) return Step(this)
-        if (videoOk) return Step(copy(video = Video.Arriving(now), attempts = 0, noNetwork = false))
+        val streamingAt = if (device == DjiState.STREAMING) streamingSince ?: now else null
+        if (videoOk) return Step(copy(video = Video.Arriving(now), attempts = 0, noNetwork = false, streamingSince = streamingAt))
         val since = when (val v = video) {
             is Video.Starting -> v.since
             is Video.Arriving -> v.lastAt
@@ -81,13 +84,16 @@ sealed interface DjiReconnect {
             handshaking -> now - attemptStartedAt > 70_000 // DjiDevice gives up after 60 s itself
             // Camera ended its stream itself: give it time to go silent (switched off) before reconnecting.
             device == DjiState.STREAMING && cameraEndedLive -> lostFor > 30_000
-            device == DjiState.STREAMING -> lostFor > 10_000 // camera says streaming, but no video arrives
+            // Camera says streaming, but no video arrives. Counted from when it said so too: the Bluetooth
+            // start alone can take longer than this.
+            device == DjiState.STREAMING -> lostFor > 10_000 && now - (streamingAt ?: now) >= 10_000
             else -> true // idle, timed out, Wi-Fi failed, Bluetooth unavailable
         }
         // A camera that never sent video is still just starting; one that did is now lost.
         val stillLost = copy(
             video = if (video is Video.Starting) video else Video.Lost(since, lostFor),
             noNetwork = noNetwork && video is Video.Starting,
+            streamingSince = streamingAt,
         )
         return if (stalled && now >= nextAttemptAt) attempt(stillLost, now) else Step(stillLost)
     }
@@ -110,7 +116,7 @@ sealed interface DjiReconnect {
         val n = from.attempts + 1
         // Back off 3 s, 5 s, 10 s, then every 20 s while the camera stays away.
         val wait = when (n) { 1 -> 3_000L; 2 -> 5_000L; 3 -> 10_000L; else -> 20_000L }
-        return Step(from.copy(attempts = n, attemptStartedAt = now, nextAttemptAt = now + wait, noNetwork = false), listOf(Action.Attempt))
+        return Step(from.copy(attempts = n, attemptStartedAt = now, nextAttemptAt = now + wait, noNetwork = false, streamingSince = null), listOf(Action.Attempt))
     }
 
     private companion object {

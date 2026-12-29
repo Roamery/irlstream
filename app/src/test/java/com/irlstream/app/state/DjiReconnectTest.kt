@@ -49,6 +49,12 @@ class DjiReconnectTest {
         assertTrue(state.lostAt(36_000, DjiState.STREAMING, ended = true).attempts)
     }
 
+    @Test fun aCameraThatStartsSlowlyStillGetsTimeToConnect() {
+        val state = started().lostAt(30_000, DjiState.STREAMING).state
+        assertFalse(state.lostAt(39_000, DjiState.STREAMING).attempts)
+        assertTrue(state.lostAt(40_000, DjiState.STREAMING).attempts)
+    }
+
     @Test fun showsReconnectingOnlyAfterVideoHadArrived() {
         assertEquals("", started().lostAt(2_000).state.text)
         assertEquals("Reconnecting… (7 s)", started().videoAt(5_000).lostAt(12_000).state.text)

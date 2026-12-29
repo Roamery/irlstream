@@ -174,7 +174,7 @@ class DjiDevice(
 
     private fun setState(s: DjiState) {
         if (s == state) return
-        Log.i(TAG, "State $state -> $s")
+        Log.w(TAG, "State $state -> $s")
         state = s
         onUpdate(s, battery)
     }
@@ -249,7 +249,7 @@ class DjiDevice(
                         if (!g.requestMtu(517)) discover(g)
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
-                        Log.i(TAG, "Disconnected (status $status) in state $state")
+                        Log.w(TAG, "Disconnected (status $status) in state $state")
                         if (state == DjiState.STREAMING) {
                             if (liveEnded) {
                                 // Stream ended by the camera, then the link went: switched off.
@@ -364,6 +364,7 @@ class DjiDevice(
             }
             DjiState.SETTING_UP_WIFI -> if (m.id == WIFI_ID) {
                 if (!m.payload.contentEquals(byteArrayOf(0, 0))) {
+                    Log.w(TAG, "Wi-Fi join failed, camera replied ${m.payload.hex()}")
                     fail(DjiState.WIFI_FAILED)
                     return
                 }
