@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +29,8 @@ import com.pedro.library.util.QueueAwareBitrateAdapter
 
 private const val TAG = "stream"
 private const val MIN_VIDEO_BITRATE = 250_000
+/** Longest wait for a stopped sender to report that it is closed. */
+private const val CLOSE_TIMEOUT_MS = 20_000L
 
 /**
  * The connection to the receiver, from GO LIVE to END: transport by URL scheme, adaptive bitrate, reconnects.
@@ -47,6 +50,8 @@ class LiveSession(
     private val onStatus: (String) -> Unit,
 ) : ConnectChecker {
     private val main = Handler(Looper.getMainLooper())
+    /** Until when a stopped sender may still be closing (uptime ms); 0 once it has said it is closed. */
+    private var closingUntilMs = 0L
     private var connection by mutableStateOf<Connection<Attempt>>(Connection.Offline)
     val state: LiveState get() = connection.liveState
     /** The user wants to be live (connected or not yet). */
@@ -117,7 +122,12 @@ class LiveSession(
     private fun closeAttempt(next: Connection<Attempt>) {
         val attempt = connection.attempt
         connection = next // first, so anything the closing sets off is recognised as old news
-        stream()?.let { if (it.isStreaming) it.stopStream() }
+        stream()?.let {
+            if (it.isStreaming) {
+                closingUntilMs = SystemClock.uptimeMillis() + CLOSE_TIMEOUT_MS
+                it.stopStream()
+            }
+        }
         afterStop()
         attempt?.close()
     }
@@ -183,6 +193,7 @@ class LiveSession(
 
     override fun onDisconnect() {
         main.post {
+            closingUntilMs = 0
             if (connection is Connection.Live) handleFailure("Disconnected")
         }
     }
@@ -246,8 +257,18 @@ class LiveSession(
                 }
                 main.removeCallbacks(abrTick)
                 main.post(abrTick)
-                startStream(localUrl)
+                startWhenClosed(localUrl)
             }
+        }
+
+        /**
+         * RootEncoder ignores a start while it is still closing the last connection, which takes seconds with no
+         * network, and then nothing ever connects. So wait for it to finish.
+         */
+        private fun startWhenClosed(url: String) {
+            if (!current) return
+            if (SystemClock.uptimeMillis() < closingUntilMs) main.postDelayed({ startWhenClosed(url) }, 200)
+            else startStream(url)
         }
 
         override fun onSrtlaError(message: String) {

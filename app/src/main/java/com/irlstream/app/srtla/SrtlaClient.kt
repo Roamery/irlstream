@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 private const val TAG = "srtla"
+private const val SERVER_SILENCE_NANOS = 5_000_000_000L
 
 data class LinkStats(val name: String, val kbps: Long, val rttMs: Int, val inFlight: Int, val active: Boolean)
 
@@ -67,6 +68,8 @@ class SrtlaClient(
     @Volatile private var totalInFlight = 0
     @Volatile private var linkStats: List<LinkStats> = emptyList()
     private var lastStatsNanos = System.nanoTime()
+    /** When the server last sent something; 0 = not yet. A live SRT receiver answers many times a second. */
+    private var lastFromServerNanos = 0L
 
     fun start(host: String, port: Int) = executor.execute {
         this.host = host
@@ -214,6 +217,12 @@ class SrtlaClient(
         linkStats = connections.map {
             LinkStats(it.name, (it.pollBytesSent() * 8 / 1000 / seconds).toLong(), it.rttMs, it.inFlightCount, it.isRegistered)
         }
+        // The sender never notices a dead receiver by itself: after a dropout the server has closed the session and
+        // ignores what still arrives, so only a new connection gets the stream back.
+        if (state == State.RUNNING && lastFromServerNanos != 0L && now - lastFromServerNanos > SERVER_SILENCE_NANOS) {
+            lastFromServerNanos = 0
+            fail("Connection lost")
+        }
     }
 
     override fun onSocketConnected(connection: RemoteConnection) {
@@ -244,6 +253,7 @@ class SrtlaClient(
     }
 
     override fun onPacketFromServer(packet: ByteArray) {
+        lastFromServerNanos = System.nanoTime()
         val socket = localSocket ?: return
         val peer = localPeer ?: return
         try {

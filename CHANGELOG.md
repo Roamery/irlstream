@@ -5,6 +5,7 @@ User-visible changes to IRL Stream, newest first, grouped by date.
 ## 2026-12-29
 
 - Fixed SRT and SRTLA never connecting ("ICMP Port Unreachable").
+- Fixed SRT and SRTLA not reconnecting after the network drops: the app now notices the server has gone quiet and connects again.
 
 ## 2026-12-26
 
