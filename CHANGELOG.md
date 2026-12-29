@@ -4,6 +4,7 @@ User-visible changes to IRL Stream, newest first, grouped by date.
 
 ## 2026-12-29
 
+- Version 0.1.2 includes everything below dated 2026-12-29.
 - Settings export no longer saves stream keys, Wi-Fi passwords or the secret parts of addresses. Importing keeps the ones already on the phone; older export files still import.
 - Experimental: the app can open its own Wi-Fi network for DJI cameras, for phones whose hotspot the camera cannot join (Settings, DJI cameras).
 - Fixed a DJI camera being restarted before it had time to send video when its start took more than 10 seconds.

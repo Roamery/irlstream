@@ -231,7 +231,7 @@ class RtmpServer(
                     val key = streamName.substringBefore('?')
                     val target = sinks[key]
                     if (target == null) {
-                        Log.w(TAG, "Rejected publisher $remote: wrong stream key '$key'")
+                        Log.w(TAG, "Rejected publisher $remote: wrong stream key")
                         sendCommand(5, 1, "onStatus", 0.0, null, mapOf(
                             "level" to "error", "code" to "NetStream.Publish.BadName",
                             "description" to "Wrong stream key",

@@ -32,7 +32,7 @@ only been tested on a Pixel 10 Pro.
 - Twitch viewer count while live (can be turned off in settings)
 - Phone zoom picker in a column on the right of the screen
 - Keeps streaming with the screen locked or the app in the background
-- Settings export and import
+- Settings export and import (stream keys and passwords are left out)
 
 ## Build
 
