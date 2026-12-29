@@ -2,6 +2,10 @@
 
 User-visible changes to IRL Stream, newest first, grouped by date.
 
+## 2026-12-29
+
+- Fixed SRT and SRTLA never connecting ("ICMP Port Unreachable").
+
 ## 2026-12-26
 
 - Version 0.1.1 is out, with everything below dated 2026-12-26 and the fixes from 2026-12-21.

@@ -157,7 +157,8 @@ class SrtlaClient(
     }
 
     private fun startLocalListener() {
-        val socket = DatagramSocket(0, InetAddress.getLoopbackAddress())
+        // IPv4 on purpose: the sender is pointed at 127.0.0.1, and getLoopbackAddress() is ::1 on Android.
+        val socket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
         localSocket = socket
         thread(name = "srtla-local", isDaemon = true) {
             val buffer = ByteArray(2048)
