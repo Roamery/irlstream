@@ -29,7 +29,7 @@ class ExternalCameras(
         private set
     private var server: RtmpServer? = null
     private var serverPort: Int? = null
-    private val network = CameraNetwork(context)
+    private val network = CameraNetwork(context, onMessage)
 
     fun slot(id: String): CameraSlot? = slots.firstOrNull { it.id == id }
 

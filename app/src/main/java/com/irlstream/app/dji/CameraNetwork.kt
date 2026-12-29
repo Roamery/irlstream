@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
@@ -24,16 +25,24 @@ data class CameraNetworkInfo(val ssid: String, val password: String, val phoneIp
  * access point. It works where the phone's hotspot only offers WPA3. Mobile data keeps carrying the stream.
  * Main thread.
  */
-class CameraNetwork(private val context: Context) {
+class CameraNetwork(private val context: Context, private val onProblem: (String) -> Unit) {
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
     private var info: CameraNetworkInfo? = null
     private var busy = false
+    /** 2.4 GHz first, which every camera can join; Android's choice if the phone cannot open it there. */
+    private var anyBand = false
+    private var lastProblem = ""
 
     /** The running network, or null while it is being set up (call again later). */
     @SuppressLint("MissingPermission")
     fun ensure(): CameraNetworkInfo? {
-        if (Build.VERSION.SDK_INT < 29 || !granted(context)) return null
+        if (Build.VERSION.SDK_INT < 29) return null
+        if (!granted(context)) return problem("Allow the app to find nearby devices to open the camera Wi-Fi")
+        if (context.getSystemService(WifiManager::class.java)?.isWifiEnabled != true) {
+            info = null
+            return problem("Turn Wi-Fi on for the camera network (it does not need to be connected)")
+        }
         val m = manager ?: context.getSystemService(WifiP2pManager::class.java)?.also { manager = it } ?: return null
         val c = channel ?: m.initialize(context, Looper.getMainLooper(), null)?.also { channel = it } ?: return null
         // Ask every time: Android can end the group behind our back.
@@ -59,22 +68,37 @@ class CameraNetwork(private val context: Context) {
             .setNetworkName(NETWORK_NAME)
             .setPassphrase(password())
             .enablePersistentMode(false)
+            .setGroupOperatingBand(
+                if (anyBand) WifiP2pConfig.GROUP_OWNER_BAND_AUTO else WifiP2pConfig.GROUP_OWNER_BAND_2GHZ,
+            )
             .build()
         m.createGroup(c, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 busy = false
-                Log.w(TAG, "Camera network created")
+                lastProblem = ""
+                Log.w(TAG, "Camera network created, any band $anyBand")
             }
 
             override fun onFailure(reason: Int) {
                 busy = false
-                Log.w(TAG, "Camera network could not be created, reason $reason")
+                Log.w(TAG, "Camera network could not be created, reason $reason, any band $anyBand")
+                if (anyBand) problem("Could not open the camera Wi-Fi. Turn the hotspot off and try Wi-Fi off and on.")
+                anyBand = !anyBand
             }
         })
     }
 
+    /** Says each problem once, not on every retry. */
+    private fun problem(text: String): CameraNetworkInfo? {
+        if (text != lastProblem) onProblem(text)
+        lastProblem = text
+        return null
+    }
+
     @SuppressLint("MissingPermission")
     fun stop() {
+        lastProblem = ""
+        anyBand = false
         val c = channel ?: return
         manager?.removeGroup(c, null)
         if (Build.VERSION.SDK_INT >= 27) c.close()

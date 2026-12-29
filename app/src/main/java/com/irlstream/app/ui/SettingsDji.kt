@@ -126,6 +126,14 @@ internal fun DjiSection(s: AppSettings, update: (AppSettings) -> Unit) {
             )
         }
     }
+    if (s.djiOwnNetwork) {
+        Text(
+            "Keep Wi-Fi on and the hotspot off. The Wi-Fi name, password and \"stream over\" choice below are " +
+                "only used for cameras with a custom URL.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
     Text("Wi-Fi the cameras join (your phone's hotspot, or the Wi-Fi the phone is on)", style = MaterialTheme.typography.bodySmall)
     var showPassword by remember { mutableStateOf(false) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
